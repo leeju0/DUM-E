@@ -15,6 +15,17 @@ use tauri::{async_runtime, AppHandle, Manager};
 const CHAT_WORKER: &str = include_str!("../../backend/chat_worker.py");
 const WORKER_UNAVAILABLE: &str = "WORKER_UNAVAILABLE";
 
+pub(crate) fn final_reply(reply: &str) -> &str {
+    let mut reply = reply.trim_start();
+    while let Some(thinking) = reply.strip_prefix("<think>") {
+        let Some((_, answer)) = thinking.split_once("</think>") else {
+            return "";
+        };
+        reply = answer.trim_start();
+    }
+    reply
+}
+
 #[derive(Default)]
 pub struct ModelState {
     chat: ModelSlot,
@@ -202,7 +213,30 @@ pub async fn send_message(
         if matches!(&response, Err(error) if error == WORKER_UNAVAILABLE) {
             slot.take();
         }
-        response
+        response.and_then(|raw| {
+            let reply = final_reply(&raw);
+            if reply.is_empty() {
+                return Err("GENERATION_FAILED".to_owned());
+            }
+            Ok(reply.to_owned())
+        })
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::final_reply;
+
+    #[test]
+    fn hides_reasoning_without_a_final_answer() {
+        assert_eq!(final_reply("<think>Unfinished reasoning"), "");
+        assert_eq!(final_reply("<think>Reasoning only</think>\n"), "");
+    }
+
+    #[test]
+    fn preserves_think_tags_in_the_answer_body() {
+        let answer = "예시입니다.\n\n`<think>내용</think>`";
+        assert_eq!(final_reply(answer), answer);
+    }
 }

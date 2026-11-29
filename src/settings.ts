@@ -16,7 +16,7 @@ const modelsDirectory = "~/Library/Application Support/DUM-E/models";
 
 export const defaultSettings: Settings = {
   assistantName: "DUM-E",
-  chatModelPath: `${modelsDirectory}/Qwen3-1.7B-MLX-4bit`,
+  chatModelPath: `${modelsDirectory}/Gemma-4-E2B-it-4bit`,
   embeddingModelPath: `${modelsDirectory}/multilingual-e5-small`,
 };
 

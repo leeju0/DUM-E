@@ -18,7 +18,7 @@ DUM-E는 macOS에서 동작하는 경량 로컬 AI 비서다. 서비스 이름�
 
 | 용도 | 모델 | 실행 환경과 설정 |
 |---|---|---|
-| 채팅 | Qwen3-1.7B-MLX-4bit | MLX-LM, 4비트 양자화, 약 914MB |
+| 채팅 | Gemma 4 E2B IT | MLX-LM, 4비트 양자화, 약 3.58 GB |
 | 임베딩 | multilingual-e5-small | ONNX Runtime, 384차원, 최대 512토큰, ARM64 호환 INT8 동적 양자화 |
 
 설정에서 기본 모델을 각각 설치할 수 있다. 임베딩은 공식 저장소의 FP32 ONNX 버전을 먼저 제공한다. 설치 이후에는 로컬 파일을 재사용하며 중복 다운로드를 방지한다. 이미 설치한 모델은 경로를 직접 지정할 수 있다.
@@ -27,10 +27,10 @@ DUM-E는 macOS에서 동작하는 경량 로컬 AI 비서다. 서비스 이름�
 
 | 용도 | `models/` 아래 폴더 |
 |---|---|
-| 채팅 | `Qwen3-1.7B-MLX-4bit/` |
+| 채팅 | `Gemma-4-E2B-it-4bit/` |
 | 임베딩 | `multilingual-e5-small/` |
 
-- [채팅 모델](https://huggingface.co/Qwen/Qwen3-1.7B-MLX-4bit)
+- [채팅 모델](https://huggingface.co/mlx-community/gemma-4-e2b-it-4bit)
 - [임베딩 모델](https://huggingface.co/intfloat/multilingual-e5-small) · [ONNX 파일](https://huggingface.co/intfloat/multilingual-e5-small/tree/main/onnx)
 
 ## 4. 기술 구성과 프로세스
@@ -54,7 +54,7 @@ FastAPI, HTTP 서버, WebSocket, 별도 언어 모델 서빙 서버와 벡터 �
 
 | 항목 | 값 |
 |---|---|
-| 모델 | Qwen3-1.7B-MLX-4bit |
+| 모델 | Gemma 4 E2B IT MLX 4-bit |
 | 전체 문맥 한도 | 4,096토큰 |
 | 최대 생성 길이 | 512토큰 |
 | 생성 온도 | 0.3 |

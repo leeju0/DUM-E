@@ -6,9 +6,9 @@ export type DownloadProgress = { percent: number; remainingSeconds: number | nul
 
 export const defaultModels = {
   chat: {
-    name: "Qwen3-1.7B-MLX-4bit",
-    url: "https://huggingface.co/Qwen/Qwen3-1.7B-MLX-4bit",
-    details: "약 930 MB",
+    name: "Gemma 4 E2B IT MLX 4-bit",
+    url: "https://huggingface.co/mlx-community/gemma-4-e2b-it-4bit",
+    details: "약 3.58 GB",
   },
   embedding: {
     name: "multilingual-e5-small",

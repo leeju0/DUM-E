@@ -79,18 +79,17 @@ impl ModelFile {
 }
 
 const CHAT: Model = Model {
-    repository: "Qwen/Qwen3-1.7B-MLX-4bit",
-    revision: "21457c6f51ed54a7c16e988c0844db973815c137",
-    folder: "Qwen3-1.7B-MLX-4bit",
+    repository: "mlx-community/gemma-4-e2b-it-4bit",
+    revision: "238767527555cb75a05732a84dff5d6ba0dd6809",
+    folder: "Gemma-4-E2B-it-4bit",
     files: &[
-        ModelFile::new("LICENSE", 11_343),
-        ModelFile::new("config.json", 988),
-        ModelFile::new("merges.txt", 1_671_853),
-        ModelFile::new("model.safetensors.index.json", 49_731),
-        ModelFile::new("tokenizer_config.json", 8_311),
-        ModelFile::new("vocab.json", 2_776_833),
-        ModelFile::verified("tokenizer.json", 11_422_654, "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"),
-        ModelFile::verified("model.safetensors", 914_316_100, "42e688d626b3e144bf721af7517a82f3ea7e97bb5764fef1c89942bf9165072a"),
+        ModelFile::new("config.json", 6_395),
+        ModelFile::new("generation_config.json", 208),
+        ModelFile::new("chat_template.jinja", 17_336),
+        ModelFile::new("model.safetensors.index.json", 218_323),
+        ModelFile::new("tokenizer_config.json", 2_740),
+        ModelFile::verified("tokenizer.json", 32_169_626, "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f"),
+        ModelFile::verified("model.safetensors", 3_550_670_554, "038e39a37a7667373d2c3991375446b10c96ae1d717a68674870343db376b76e"),
     ],
 };
 

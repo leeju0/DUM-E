@@ -22,7 +22,7 @@ test("restores both model paths exactly and defaults the assistant name", () => 
 
 test("restores defaults after invalid stored settings", () => {
   const settings = readSettings({ getItem: () => "{" });
-  assert.equal(settings.chatModelPath, "~/Library/Application Support/DUM-E/models/Qwen3-1.7B-MLX-4bit");
+  assert.equal(settings.chatModelPath, "~/Library/Application Support/DUM-E/models/Gemma-4-E2B-it-4bit");
   assert.equal(settings.assistantName, "DUM-E");
 });
 

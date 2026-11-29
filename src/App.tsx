@@ -298,7 +298,10 @@ export function App() {
     setOperation("sending");
     let generated = false;
     try {
-      const reply = await generateReply(next, settings.assistantName);
+      const context = next.filter((message, index) => (
+        message.role === "assistant" ? message.content !== "" : next[index + 1]?.content !== ""
+      ));
+      const reply = await generateReply(context, settings.assistantName);
       generated = true;
       const chat = await saveChatTurn(selectedChatId, content, reply);
       setSelectedChatId(chat.id);
@@ -374,7 +377,7 @@ export function App() {
                 </div>
               ) : (
                 <div className="messages" aria-live="polite">
-                  {messages.map((message, index) => (
+                  {messages.map((message, index) => message.content === "" ? null : (
                     <article className={`message ${message.role}`} key={index}>
                       <div className="speaker">{message.role === "assistant" && <span className="message-icon">{logo}</span>}{message.role === "user" ? "나" : settings.assistantName}</div>
                       {message.role === "user" ? <div className="user-bubble">{message.content}</div> : <div className="markdown"><Markdown components={{ a: ({ children }) => <span>{children}</span>, img: ({ alt }) => <span>{alt}</span> }}>{message.content}</Markdown></div>}

@@ -24,7 +24,7 @@ python3 -m venv .venv
 DUME_PYTHON="$PWD/.venv/bin/python" npm run tauri dev
 ```
 
-1. 설정에서 **기본 채팅 모델 설치**를 누른다. 앱이 `~/Library/Application Support/DUM-E/models/`에 모델을 내려받고 경로를 저장한다. 이미 가진 MLX 모델을 쓰려면 해당 폴더 경로를 직접 입력한다.
+1. 설정에서 **기본 채팅 모델 설치**를 누른다. 앱이 Gemma 4 E2B IT의 4비트 MLX 모델(약 3.58 GB)을 `~/Library/Application Support/DUM-E/models/`에 내려받고 경로를 저장한다. 이미 가진 MLX 모델을 쓰려면 해당 폴더 경로를 직접 입력한다.
 2. 채팅 모델 항목의 **로드**를 누르고 상단에 **채팅 모델 준비됨**이 표시되는지 확인한다.
 3. 채팅에서 메시지를 보내 응답이 표시되는지 확인한다. 다음 메시지에는 현재 창의 최근 대화도 전달한다.
 4. 설정에서 **언로드**를 누르고 모델 미로드 상태로 돌아오는지 확인한다.

@@ -1,3 +1,4 @@
+use crate::model::final_reply;
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use std::{fs, path::Path, time::Duration};
@@ -56,12 +57,12 @@ fn messages(connection: &Connection, id: &str) -> rusqlite::Result<Vec<ChatMessa
     let mut statement = connection.prepare(
         "SELECT user_input, assistant_output FROM interactions WHERE session_id = ?1 ORDER BY id",
     )?;
-    let pairs = statement.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let pairs = statement.query_map([id], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?;
     let mut messages = Vec::new();
     for pair in pairs {
         let (user, assistant) = pair?;
         messages.push(ChatMessage { role: "user", content: user });
-        messages.push(ChatMessage { role: "assistant", content: assistant });
+        messages.push(ChatMessage { role: "assistant", content: final_reply(&assistant).to_owned() });
     }
     Ok(messages)
 }
@@ -175,6 +176,21 @@ pub async fn delete_chat(app: AppHandle, chat_id: String) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reopening_chat_shows_only_the_final_answer() {
+        let mut connection = open(Path::new(":memory:")).unwrap();
+        let chat = append_turn(
+            &mut connection,
+            None,
+            "안녕",
+            "<think>Internal draft\nMore reasoning</think>\n\n안녕하세요, DUM-E입니다.",
+        ).unwrap();
+
+        let messages = messages(&connection, &chat.id).unwrap();
+        assert_eq!(messages[0].content, "안녕");
+        assert_eq!(messages[1].content, "안녕하세요, DUM-E입니다.");
+    }
 
     #[test]
     fn keeps_first_message_as_title_and_orders_by_latest_turn_after_reopen() {
