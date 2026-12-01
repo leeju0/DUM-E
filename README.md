@@ -2,7 +2,8 @@
 
 macOS에서 로컬 언어 모델과 대화하는 데스크톱 앱이다. 앱과 AI의 기본 이름은 DUM-E이며, AI를 부를 이름은 **설정 → 시스템 설정**에서 바꿀 수 있다.
 
-![Uploading image.png…]()
+<img width="592" height="477" alt="dumb-e" src="https://github.com/user-attachments/assets/7da4b4d0-c6fd-4b20-a187-8c646f4b7a42" />
+
 
 
 
