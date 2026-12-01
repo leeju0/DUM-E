@@ -1,10 +1,11 @@
 use crate::model::final_reply;
-use rusqlite::{params, Connection};
+use crate::turn_summary::{SummaryState, TurnSummary};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use std::{fs, path::Path, time::Duration};
-use tauri::{async_runtime, AppHandle, Manager};
+use tauri::{async_runtime, AppHandle, Emitter, Manager};
 
-const CHAT_HISTORY_UNAVAILABLE: &str = "CHAT_HISTORY_UNAVAILABLE";
+pub(crate) const CHAT_HISTORY_UNAVAILABLE: &str = "CHAT_HISTORY_UNAVAILABLE";
 
 #[derive(Debug, PartialEq, Serialize)]
 pub struct ChatSummary {
@@ -18,8 +19,27 @@ pub struct ChatMessage {
     content: String,
 }
 
+pub(crate) struct PendingTurn {
+    pub id: i64,
+    pub chat_id: String,
+    pub user_input: String,
+    pub assistant_output: String,
+    pub has_original: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedTurn {
+    id: i64,
+    created_at: String,
+    summary: Option<TurnSummary>,
+    legacy: bool,
+    failed: bool,
+    can_delete: bool,
+}
+
 fn open(path: &Path) -> rusqlite::Result<Connection> {
-    let connection = Connection::open(path)?;
+    let mut connection = Connection::open(path)?;
     connection.busy_timeout(Duration::from_secs(4))?;
     connection.execute_batch(
         "PRAGMA foreign_keys = ON;
@@ -36,9 +56,183 @@ fn open(path: &Path) -> rusqlite::Result<Connection> {
              assistant_output TEXT NOT NULL,
              created_at DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
          );
-         CREATE INDEX IF NOT EXISTS interactions_by_session ON interactions(session_id, id);",
+         CREATE INDEX IF NOT EXISTS interactions_by_session ON interactions(session_id, id);
+         CREATE TABLE IF NOT EXISTS saved_turn_summaries (
+             interaction_id INTEGER PRIMARY KEY,
+             chat_id TEXT NOT NULL,
+             chat_title TEXT NOT NULL,
+             turn_created_at DATETIME NOT NULL,
+             user_summary TEXT NOT NULL,
+             assistant_summary TEXT NOT NULL,
+             summary_format INTEGER NOT NULL DEFAULT 0,
+             created_at DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         );
+         CREATE INDEX IF NOT EXISTS summaries_by_chat ON saved_turn_summaries(chat_id, interaction_id);
+         CREATE TABLE IF NOT EXISTS excluded_turn_summaries (
+             interaction_id INTEGER PRIMARY KEY REFERENCES interactions(id) ON DELETE CASCADE
+         );",
     )?;
+    if !has_summary_format(&connection)? || has_legacy_summaries(&connection)? {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !has_summary_format(&transaction)? {
+            transaction.execute_batch(
+                "ALTER TABLE saved_turn_summaries ADD COLUMN summary_format INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        if has_legacy_summaries(&transaction)? {
+            transaction.execute_batch(
+                "INSERT INTO saved_turn_summaries
+                    (interaction_id, chat_id, chat_title, turn_created_at, user_summary, assistant_summary, created_at)
+                 SELECT i.id, i.session_id, c.title, i.created_at, s.user_summary, s.assistant_summary, s.created_at
+                 FROM turn_summaries s JOIN interactions i ON i.id = s.interaction_id
+                 JOIN sessions c ON c.id = i.session_id
+                 WHERE NOT EXISTS (SELECT 1 FROM excluded_turn_summaries x WHERE x.interaction_id = i.id)
+                 ON CONFLICT(interaction_id) DO NOTHING;
+                 DROP TABLE turn_summaries;",
+            )?;
+        }
+        transaction.commit()?;
+    }
     Ok(connection)
+}
+
+fn has_summary_format(connection: &Connection) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('saved_turn_summaries') WHERE name = 'summary_format')",
+        [], |row| row.get(0),
+    )
+}
+
+fn has_legacy_summaries(connection: &Connection) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turn_summaries')",
+        [], |row| row.get(0),
+    )
+}
+
+pub(crate) fn next_pending_turn(connection: &mut Connection) -> rusqlite::Result<Option<PendingTurn>> {
+    connection.query_row(
+        "SELECT i.id, i.session_id, i.user_input, i.assistant_output, 1 FROM interactions i
+         LEFT JOIN saved_turn_summaries s ON s.interaction_id = i.id
+         WHERE COALESCE(s.summary_format, 0) IN (0, 1)
+         AND NOT EXISTS (SELECT 1 FROM excluded_turn_summaries x WHERE x.interaction_id = i.id)
+         UNION ALL
+         SELECT s.interaction_id, s.chat_id, s.user_summary, s.assistant_summary, 0 FROM saved_turn_summaries s
+         WHERE s.summary_format = 0 AND NOT EXISTS (SELECT 1 FROM interactions i WHERE i.id = s.interaction_id)
+         ORDER BY 1 LIMIT 1",
+        [],
+        |row| {
+            let assistant: String = row.get(3)?;
+            Ok(PendingTurn {
+                id: row.get(0)?,
+                chat_id: row.get(1)?,
+                user_input: row.get(2)?,
+                assistant_output: final_reply(&assistant).to_owned(),
+                has_original: row.get(4)?,
+            })
+        },
+    ).optional()
+}
+
+pub(crate) fn requeue_failed_summaries(connection: &mut Connection) -> rusqlite::Result<()> {
+    connection.execute(
+        "UPDATE saved_turn_summaries SET summary_format = CASE summary_format WHEN -2 THEN 1 ELSE 0 END
+         WHERE summary_format IN (-2, -1)",
+        [],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn save_turn_summary(
+    connection: &mut Connection,
+    id: i64,
+    summary: Option<&TurnSummary>,
+) -> rusqlite::Result<bool> {
+    let (user, assistant, format) = match summary {
+        Some(summary) => (Some(summary.user.as_str()), Some(summary.assistant.as_str()), 2),
+        None => (None, None, -1),
+    };
+    let transaction = connection.transaction()?;
+    let migrated = transaction.execute(
+        "UPDATE saved_turn_summaries SET user_summary = COALESCE(?2, user_summary),
+         assistant_summary = COALESCE(?3, assistant_summary),
+         summary_format = CASE WHEN ?4 = -1 AND summary_format = 1 THEN -2 ELSE ?4 END
+         WHERE interaction_id = ?1 AND summary_format IN (0, 1)",
+        params![id, user, assistant, format],
+    )?;
+    let saved = migrated != 0 || transaction.execute(
+        "INSERT INTO saved_turn_summaries
+            (interaction_id, chat_id, chat_title, turn_created_at, user_summary, assistant_summary, summary_format)
+         SELECT i.id, i.session_id, c.title, i.created_at, COALESCE(?2, ''), COALESCE(?3, ''), ?4
+         FROM interactions i JOIN sessions c ON c.id = i.session_id WHERE i.id = ?1
+         AND NOT EXISTS (SELECT 1 FROM excluded_turn_summaries x WHERE x.interaction_id = i.id)
+         ON CONFLICT(interaction_id) DO NOTHING",
+        params![id, user, assistant, format],
+    )? != 0;
+    transaction.commit()?;
+    Ok(saved)
+}
+
+fn remove_turn_summary(connection: &mut Connection, chat_id: &str, id: i64) -> rusqlite::Result<()> {
+    let transaction = connection.transaction()?;
+    let deleted = transaction.execute(
+        "DELETE FROM saved_turn_summaries WHERE chat_id = ?1 AND interaction_id = ?2",
+        params![chat_id, id],
+    )?;
+    if deleted != 0 {
+        // Remember the removal only as long as the original turn exists.
+        transaction.execute(
+            "INSERT OR IGNORE INTO excluded_turn_summaries (interaction_id)
+             SELECT id FROM interactions WHERE id = ?1",
+            [id],
+        )?;
+    }
+    transaction.commit()
+}
+
+fn saved_chats(connection: &Connection) -> rusqlite::Result<Vec<ChatSummary>> {
+    let mut statement = connection.prepare(
+        "WITH records(chat_id, title, turn_id) AS (
+             SELECT s.chat_id, COALESCE(c.title, s.chat_title), s.interaction_id
+             FROM saved_turn_summaries s LEFT JOIN sessions c ON c.id = s.chat_id
+             UNION ALL
+             SELECT i.session_id, c.title, i.id FROM interactions i JOIN sessions c ON c.id = i.session_id
+             WHERE NOT EXISTS (SELECT 1 FROM excluded_turn_summaries x WHERE x.interaction_id = i.id)
+         )
+         SELECT chat_id, MAX(title) FROM records GROUP BY chat_id ORDER BY MAX(turn_id) DESC",
+    )?;
+    let rows = statement.query_map([], |row| Ok(ChatSummary { id: row.get(0)?, title: row.get(1)? }))?;
+    rows.collect()
+}
+
+fn saved_turns(connection: &Connection, chat_id: &str) -> rusqlite::Result<Vec<SavedTurn>> {
+    let mut statement = connection.prepare(
+        "SELECT interaction_id, turn_created_at, user_summary, assistant_summary, summary_format
+         FROM saved_turn_summaries WHERE chat_id = ?1
+         UNION ALL
+         SELECT i.id, i.created_at, NULL, NULL, NULL FROM interactions i WHERE i.session_id = ?1
+         AND NOT EXISTS (SELECT 1 FROM saved_turn_summaries s WHERE s.interaction_id = i.id)
+         AND NOT EXISTS (SELECT 1 FROM excluded_turn_summaries x WHERE x.interaction_id = i.id)
+         ORDER BY 1",
+    )?;
+    let rows = statement.query_map([chat_id], |row| {
+        let format: Option<i64> = row.get(4)?;
+        let legacy = matches!(format, Some(1 | -2));
+        let summary = if format == Some(2) || legacy {
+            Some(TurnSummary { user: row.get(2)?, assistant: row.get(3)? })
+        } else {
+            None
+        };
+        Ok(SavedTurn {
+            id: row.get(0)?,
+            created_at: row.get(1)?,
+            summary,
+            legacy,
+            failed: format == Some(-1),
+            can_delete: format.is_some(),
+        })
+    })?;
+    rows.collect()
 }
 
 fn list(connection: &Connection) -> rusqlite::Result<Vec<ChatSummary>> {
@@ -117,9 +311,19 @@ fn rename(connection: &Connection, id: &str, title: &str) -> rusqlite::Result<St
     Ok(title)
 }
 
-fn delete(connection: &Connection, id: &str) -> rusqlite::Result<()> {
-    connection.execute("DELETE FROM sessions WHERE id = ?1", [id])?;
-    Ok(())
+fn delete(connection: &mut Connection, id: &str) -> rusqlite::Result<()> {
+    let transaction = connection.transaction()?;
+    transaction.execute(
+        "DELETE FROM saved_turn_summaries WHERE chat_id = ?1 AND user_summary = '' AND assistant_summary = ''",
+        [id],
+    )?;
+    transaction.execute(
+        "UPDATE saved_turn_summaries SET chat_title = (SELECT title FROM sessions WHERE id = ?1)
+         WHERE chat_id = ?1 AND EXISTS (SELECT 1 FROM sessions WHERE id = ?1)",
+        [id],
+    )?;
+    transaction.execute("DELETE FROM sessions WHERE id = ?1", [id])?;
+    transaction.commit()
 }
 
 fn history_error(error: impl std::fmt::Display) -> String {
@@ -127,7 +331,7 @@ fn history_error(error: impl std::fmt::Display) -> String {
     CHAT_HISTORY_UNAVAILABLE.to_owned()
 }
 
-async fn with_history<T: Send + 'static>(
+pub(crate) async fn with_history<T: Send + 'static>(
     app: AppHandle,
     task: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
 ) -> Result<T, String> {
@@ -147,6 +351,11 @@ pub async fn list_chats(app: AppHandle) -> Result<Vec<ChatSummary>, String> {
 }
 
 #[tauri::command]
+pub async fn list_saved_chats(app: AppHandle) -> Result<Vec<ChatSummary>, String> {
+    with_history(app, |connection| saved_chats(connection)).await
+}
+
+#[tauri::command]
 pub async fn get_chat_messages(app: AppHandle, chat_id: String) -> Result<Vec<ChatMessage>, String> {
     with_history(app, move |connection| messages(connection, &chat_id)).await
 }
@@ -158,24 +367,164 @@ pub async fn save_chat_turn(
     user_input: String,
     assistant_output: String,
 ) -> Result<ChatSummary, String> {
-    with_history(app, move |connection| {
+    let chat = with_history(app.clone(), move |connection| {
         append_turn(connection, chat_id.as_deref(), &user_input, &assistant_output)
-    }).await
+    }).await?;
+    notify_summaries_changed(&app, &chat.id);
+    app.state::<SummaryState>().schedule();
+    Ok(chat)
+}
+
+#[tauri::command]
+pub async fn list_turn_summaries(app: AppHandle, chat_id: String) -> Result<Vec<SavedTurn>, String> {
+    with_history(app, move |connection| saved_turns(connection, &chat_id)).await
+}
+
+pub(crate) fn notify_summaries_changed(app: &AppHandle, chat_id: &str) {
+    let _ = app.emit("turn-summaries-changed", chat_id);
+}
+
+#[tauri::command]
+pub async fn delete_turn_summary(app: AppHandle, chat_id: String, turn_id: i64) -> Result<(), String> {
+    let id = chat_id.clone();
+    with_history(app.clone(), move |connection| remove_turn_summary(connection, &id, turn_id)).await?;
+    notify_summaries_changed(&app, &chat_id);
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn rename_chat(app: AppHandle, chat_id: String, title: String) -> Result<String, String> {
-    with_history(app, move |connection| rename(connection, &chat_id, &title)).await
+    let id = chat_id.clone();
+    let title = with_history(app.clone(), move |connection| rename(connection, &id, &title)).await?;
+    notify_summaries_changed(&app, &chat_id);
+    Ok(title)
 }
 
 #[tauri::command]
 pub async fn delete_chat(app: AppHandle, chat_id: String) -> Result<(), String> {
-    with_history(app, move |connection| delete(connection, &chat_id)).await
+    let id = chat_id.clone();
+    with_history(app.clone(), move |connection| delete(connection, &id)).await?;
+    notify_summaries_changed(&app, &chat_id);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_summary_survives_deleting_its_chat() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("chats.sqlite3");
+        let mut connection = open(&path).unwrap();
+        let chat = append_turn(&mut connection, None, "2개 설치", "경로는 /tmp/models").unwrap();
+        let turn = next_pending_turn(&mut connection).unwrap().unwrap();
+        assert_eq!(turn.chat_id, chat.id);
+        assert_eq!(turn.assistant_output, "경로는 /tmp/models");
+        assert!(saved_turns(&connection, &chat.id).unwrap()[0].summary.is_none());
+        let summary = TurnSummary { user: "\"2개 설치\"라고 요청함.".into(), assistant: "/tmp/models".into() };
+        assert!(save_turn_summary(&mut connection, turn.id, Some(&summary)).unwrap());
+        assert!(!save_turn_summary(&mut connection, turn.id, Some(&summary)).unwrap());
+        rename(&connection, &chat.id, "바꾼 제목").unwrap();
+        delete(&mut connection, &chat.id).unwrap();
+        drop(connection);
+
+        let mut connection = open(&path).unwrap();
+        let archived = saved_turns(&connection, &chat.id).unwrap();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].summary.as_ref().unwrap().user, summary.user);
+        assert_eq!(archived[0].summary.as_ref().unwrap().assistant, "/tmp/models");
+        assert!(archived[0].created_at.ends_with('Z'));
+        assert!(list(&connection).unwrap().is_empty());
+        assert_eq!(saved_chats(&connection).unwrap(), vec![ChatSummary { id: chat.id.clone(), title: "바꾼 제목".into() }]);
+        assert!(next_pending_turn(&mut connection).unwrap().is_none());
+        assert!(!save_turn_summary(&mut connection, turn.id, Some(&summary)).unwrap());
+        remove_turn_summary(&mut connection, &chat.id, turn.id).unwrap();
+        assert!(saved_chats(&connection).unwrap().is_empty());
+    }
+
+    #[test]
+    fn removing_one_summary_preserves_other_turns_and_prevents_regeneration() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("chats.sqlite3");
+        let mut connection = open(&path).unwrap();
+        let chat = append_turn(&mut connection, None, "첫 질문", "첫 답변").unwrap();
+        let first = next_pending_turn(&mut connection).unwrap().unwrap();
+        let summary = TurnSummary { user: "질문".into(), assistant: "답변".into() };
+        assert!(save_turn_summary(&mut connection, first.id, Some(&summary)).unwrap());
+        append_turn(&mut connection, Some(&chat.id), "둘째 질문", "둘째 답변").unwrap();
+        let second = next_pending_turn(&mut connection).unwrap().unwrap();
+        assert!(save_turn_summary(&mut connection, second.id, Some(&summary)).unwrap());
+
+        remove_turn_summary(&mut connection, "wrong-chat", first.id).unwrap();
+        assert_eq!(saved_turns(&connection, &chat.id).unwrap().len(), 2);
+        remove_turn_summary(&mut connection, &chat.id, first.id).unwrap();
+        assert_eq!(messages(&connection, &chat.id).unwrap().len(), 4);
+        let saved = saved_turns(&connection, &chat.id).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].id, second.id);
+        drop(connection);
+
+        let mut connection = open(&path).unwrap();
+        assert!(next_pending_turn(&mut connection).unwrap().is_none());
+        assert!(!save_turn_summary(&mut connection, first.id, Some(&summary)).unwrap());
+    }
+
+    #[test]
+    fn migrates_existing_summaries_with_the_original_turn_time() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("chats.sqlite3");
+        let mut connection = open(&path).unwrap();
+        let chat = append_turn(&mut connection, None, "원래 질문", "원래 답변").unwrap();
+        connection.execute_batch(
+            "CREATE TABLE turn_summaries (
+                 interaction_id INTEGER PRIMARY KEY REFERENCES interactions(id) ON DELETE CASCADE,
+                 user_summary TEXT NOT NULL, assistant_summary TEXT NOT NULL, created_at DATETIME NOT NULL
+             );
+             UPDATE interactions SET created_at = '2026-11-30T01:00:00Z';
+             INSERT INTO turn_summaries SELECT id, '질문 요약', '답변 요약', '2026-11-30T01:01:00Z' FROM interactions;",
+        ).unwrap();
+        drop(connection);
+
+        let mut connection = open(&path).unwrap();
+        delete(&mut connection, &chat.id).unwrap();
+        let saved = saved_turns(&connection, &chat.id).unwrap();
+        assert_eq!(saved[0].created_at, "2026-11-30T01:00:00Z");
+        assert!(saved[0].summary.is_none());
+        let pending = next_pending_turn(&mut connection).unwrap().unwrap();
+        assert_eq!(pending.user_input, "질문 요약");
+        assert_eq!(pending.assistant_output, "답변 요약");
+        assert!(!pending.has_original);
+        let report = TurnSummary { user: "질문했다고 기록함.".into(), assistant: "응답했다고 기록함.".into() };
+        assert!(save_turn_summary(&mut connection, pending.id, Some(&report)).unwrap());
+        assert_eq!(saved_turns(&connection, &chat.id).unwrap()[0].summary.as_ref().unwrap().user, report.user);
+        assert!(!has_legacy_summaries(&connection).unwrap());
+    }
+
+    #[test]
+    fn updates_old_notes_from_available_originals_and_does_not_display_failed_sources() {
+        let mut connection = open(Path::new(":memory:")).unwrap();
+        let chat = append_turn(&mut connection, None, "사용자 원문", "응답 원문").unwrap();
+        let turn = next_pending_turn(&mut connection).unwrap().unwrap();
+        let old = TurnSummary { user: "예전 메모".into(), assistant: "응답 메모".into() };
+        save_turn_summary(&mut connection, turn.id, Some(&old)).unwrap();
+        connection.execute("UPDATE saved_turn_summaries SET summary_format = 1", []).unwrap();
+
+        let pending = next_pending_turn(&mut connection).unwrap().unwrap();
+        assert_eq!(pending.user_input, "사용자 원문");
+        assert_eq!(pending.assistant_output, "응답 원문");
+        assert!(pending.has_original);
+        assert!(save_turn_summary(&mut connection, turn.id, None).unwrap());
+        let saved = saved_turns(&connection, &chat.id).unwrap();
+        assert!(saved[0].legacy && saved[0].can_delete);
+        assert_eq!(saved[0].summary.as_ref().unwrap().user, old.user);
+        assert!(next_pending_turn(&mut connection).unwrap().is_none());
+        requeue_failed_summaries(&mut connection).unwrap();
+        assert_eq!(next_pending_turn(&mut connection).unwrap().unwrap().id, turn.id);
+        remove_turn_summary(&mut connection, &chat.id, turn.id).unwrap();
+        requeue_failed_summaries(&mut connection).unwrap();
+        assert!(next_pending_turn(&mut connection).unwrap().is_none());
+    }
 
     #[test]
     fn reopening_chat_shows_only_the_final_answer() {
@@ -220,7 +569,7 @@ mod tests {
         assert_eq!(list(&connection).unwrap()[0].id, newest.id);
         assert_eq!(list(&connection).unwrap()[1].title, "바꾼 제목");
 
-        delete(&connection, &older.id).unwrap();
+        delete(&mut connection, &older.id).unwrap();
         assert_eq!(list(&connection).unwrap(), vec![newest]);
         let remaining: i64 = connection.query_row(
             "SELECT COUNT(*) FROM interactions WHERE session_id = ?1",

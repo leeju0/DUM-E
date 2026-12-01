@@ -31,8 +31,11 @@ export function unloadModel(kind: ModelKind): Promise<void> {
   return invoke("unload_model", { kind });
 }
 
-export function generateReply(messages: Message[], assistantName: string): Promise<string> {
-  return invoke("send_message", { messages, assistantName });
+export function generateReply(messages: Message[], assistantName: string, onDelta: (text: string) => void): Promise<string> {
+  const chunks = new Channel<string>(onDelta);
+  return invoke<string>("send_message", { messages, assistantName, chunks }).finally(() => {
+    chunks.onmessage = () => {};
+  });
 }
 
 export function installModel(kind: ModelKind, replaceExisting: boolean, onProgress: (update: DownloadProgress) => void): Promise<string> {

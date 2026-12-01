@@ -1,4 +1,5 @@
 use crate::model::{ModelKind, ModelState};
+use crate::turn_summary::SummaryState;
 use reqwest::Client;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -368,6 +369,9 @@ fn trash_model(_directory: &Path) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn remove_default_model(app: AppHandle, kind: ModelKind) -> Result<Option<String>, String> {
+    let summaries = app.state::<SummaryState>();
+    let _foreground = matches!(kind, ModelKind::Chat).then(|| summaries.prioritize());
+    let app = app.clone();
     async_runtime::spawn_blocking(move || {
         let install_state = app.state::<InstallState>();
         let active = install_state.0.lock().map_err(|_| "MODEL_REMOVE_FAILED")?;

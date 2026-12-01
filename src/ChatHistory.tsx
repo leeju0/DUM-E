@@ -131,7 +131,7 @@ export function ChatHistory({ chats, selectedId, disabled, onSelect, onRename, o
             {action.action === "rename" ? (
               <input aria-label="대화 제목" value={title} maxLength={80} onChange={(event) => setTitle(event.target.value)} disabled={saving} autoFocus />
             ) : (
-              <p>‘{action.chat.title}’ 대화와 메시지를 삭제할까요?</p>
+              <p>‘{action.chat.title}’ 대화와 메시지를 삭제할까요? 저장된 요약은 설정에 남아요.</p>
             )}
             {error && <p className="error" role="alert">{error}</p>}
             <div className="chat-dialog-actions">

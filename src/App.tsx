@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { ArrowUp, ArrowUpRight, Download, LoaderCircle, LockKeyhole, Plus, Settings2 } from "lucide-react";
 import Markdown from "react-markdown";
 import { ChatHistory } from "./ChatHistory";
 import { MemoryStatus } from "./MemoryStatus";
-import { deleteChat, getChatMessages, listChats, renameChat, saveChatTurn } from "./chatHistoryApi";
+import { SavedConversations } from "./SavedConversations";
+import { deleteChat, getChatMessages, listChats, renameChat, saveChatTurn, watchTurnSummaryStatus } from "./chatHistoryApi";
 import type { ChatSummary } from "./chatHistoryApi";
 import { cancelModelInstall, defaultModelInstalled, defaultModels, desktopAvailable, generateReply, getLoadedModel, installModel, loadModel, modelError, openModelPage, removeDefaultModel, unloadModel } from "./model";
 import type { DownloadProgress, Message } from "./model";
@@ -15,6 +16,13 @@ type Screen = "chat" | "settings";
 type ModelAction = "loading" | "unloading";
 type Operation = "sending" | `${ModelAction | "removing"}-${ModelKind}`;
 type ModelConfirmation = { kind: ModelKind; action: "remove" | "reinstall" };
+
+const settingsTabs = [
+  { id: "system", label: "시스템 설정" },
+  { id: "models", label: "모델 설정" },
+  { id: "history", label: "저장된 대화" },
+] as const;
+type SettingsTab = (typeof settingsTabs)[number]["id"];
 
 const modelLabels = {
   chat: "채팅 모델",
@@ -28,13 +36,19 @@ function downloadTimeLabel(seconds: number | null) {
   return `약 ${Math.ceil(seconds / 60)}분 남았어요.`;
 }
 
+const ReplyMarkdown = memo(function ReplyMarkdown({ text }: { text: string }) {
+  return <div className="markdown"><Markdown components={{ a: ({ children }) => <span>{children}</span>, img: ({ alt }) => <span>{alt}</span> }}>{text}</Markdown></div>;
+});
+
 export function App() {
   const [screen, setScreen] = useState<Screen>("chat");
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("system");
   const [settings, setSettings] = useState(() => readSettings(localStorage));
   const [draft, setDraft] = useState(settings);
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [selectedChatId, setSelectedChatId] = useState<string | null>(null);
   const [historyBusy, setHistoryBusy] = useState(desktopAvailable);
+  const [summarizing, setSummarizing] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [loadedModels, setLoadedModels] = useState<Record<ModelKind, string | null>>({ chat: null, embedding: null });
@@ -47,7 +61,10 @@ export function App() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const messageEnd = useRef<HTMLDivElement>(null);
+  const followReply = useRef(true);
   const composer = useRef<HTMLTextAreaElement>(null);
+  const settingsScreen = useRef<HTMLElement>(null);
+  const settingsTabButtons = useRef<(HTMLButtonElement | null)[]>([]);
   const busy = operation !== null || historyBusy;
   const loadedPath = loadedModels.chat;
 
@@ -68,14 +85,42 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (screen === "chat") messageEnd.current?.scrollIntoView({ block: "end" });
+    if (desktopAvailable) return watchTurnSummaryStatus(setSummarizing);
+  }, []);
+
+  useEffect(() => {
+    if (screen === "chat" && followReply.current) messageEnd.current?.scrollIntoView({ block: "end" });
   }, [messages, operation, screen]);
 
-  function navigate(next: Screen) {
+  function navigate(next: Screen, tab?: SettingsTab) {
+    if (tab) selectSettingsTab(tab);
+    if (next === "chat") followReply.current = true;
     setScreen(next);
     setError("");
     setNotice("");
     setModelConfirmation(null);
+  }
+
+  function selectSettingsTab(tab: SettingsTab) {
+    if (tab === settingsTab) return;
+    setSettingsTab(tab);
+    setModelConfirmation(null);
+    settingsScreen.current?.scrollTo(0, 0);
+  }
+
+  function onSettingsTabKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    const last = settingsTabs.length - 1;
+    let next: number;
+    switch (event.key) {
+      case "ArrowLeft": next = index === 0 ? last : index - 1; break;
+      case "ArrowRight": next = index === last ? 0 : index + 1; break;
+      case "Home": next = 0; break;
+      case "End": next = last; break;
+      default: return;
+    }
+    event.preventDefault();
+    selectSettingsTab(settingsTabs[next].id);
+    settingsTabButtons.current[next]?.focus();
   }
 
   function newChat() {
@@ -292,21 +337,43 @@ export function App() {
     const content = input.trim();
     if (!content || !loadedPath || busy) return;
     const next: Message[] = [...messages, { role: "user", content }];
+    followReply.current = true;
     setError("");
     setMessages(next);
     setInput("");
     setOperation("sending");
     let generated = false;
+    const pendingCharacters: string[] = [];
+    let paintFrame: number | null = null;
+
+    function showNextReplyText() {
+      paintFrame = null;
+      // Keep a fast model from getting more than a few characters ahead of the screen.
+      const visible = pendingCharacters.splice(0, Math.max(1, pendingCharacters.length - 4)).join("");
+      if (visible) {
+        setMessages((current) => [...next, { role: "assistant", content: (current[next.length]?.content ?? "") + visible }]);
+      }
+      if (pendingCharacters.length) paintFrame = requestAnimationFrame(showNextReplyText);
+    }
+
+    function stopPaintingReply() {
+      if (paintFrame !== null) cancelAnimationFrame(paintFrame);
+      paintFrame = null;
+    }
+
     try {
       const context = next.filter((message, index) => (
         message.role === "assistant" ? message.content !== "" : next[index + 1]?.content !== ""
       ));
-      const reply = await generateReply(context, settings.assistantName);
+      const reply = await generateReply(context, settings.assistantName, (delta) => {
+        pendingCharacters.push(...Array.from(delta));
+        if (paintFrame === null) showNextReplyText();
+      }).finally(stopPaintingReply);
       generated = true;
+      setMessages([...next, { role: "assistant", content: reply }]);
       const chat = await saveChatTurn(selectedChatId, content, reply);
       setSelectedChatId(chat.id);
       setChats((current) => [chat, ...current.filter(({ id }) => id !== chat.id)]);
-      setMessages([...next, { role: "assistant", content: reply }]);
     } catch (failure) {
       setMessages(messages);
       setInput(content);
@@ -358,32 +425,40 @@ export function App() {
         {(desktopAvailable || screen === "settings" || loadedPath || installingKind || notice) && (
           <header className="topbar">
             {(screen === "settings" || loadedPath) && <span className="model-status" role="status">{status}</span>}
-            {screen === "chat" && (installingKind ? (
-              <button className="background-install" type="button" disabled={busy} onClick={() => navigate("settings")}>
+            {installingKind && (screen === "chat" || settingsTab !== "models") ? (
+              <button className="background-install" type="button" disabled={busy} onClick={() => navigate("settings", "models")}>
                 {modelLabels[installingKind]} 설치 중 {installProgress.percent}%
               </button>
-            ) : notice && <span className="model-status" role="status">{notice}</span>)}
-            {desktopAvailable && <MemoryStatus />}
+            ) : screen === "chat" && notice && <span className="model-status" role="status">{notice}</span>}
+            {desktopAvailable && (
+              <>
+                <span className="model-status turn-summary-status" role="status">{summarizing ? "기억 정리 중" : ""}</span>
+                <MemoryStatus />
+              </>
+            )}
           </header>
         )}
 
         {screen === "chat" ? (
           <section className="chat" aria-label="채팅">
-            <div className="chat-scroll">
+            <div className="chat-scroll" onScroll={({ currentTarget }) => {
+              const { scrollHeight, scrollTop, clientHeight } = currentTarget;
+              followReply.current = scrollHeight - scrollTop - clientHeight < 64;
+            }}>
               {messages.length === 0 ? (
                 <div className="welcome">
                   <img className="welcome-logo" src="/dum-e.png" alt="" />
                   <h1>Hello! DUM-E.</h1>
                 </div>
               ) : (
-                <div className="messages" aria-live="polite">
+                <div className="messages" aria-live="polite" aria-busy={operation === "sending"}>
                   {messages.map((message, index) => message.content === "" ? null : (
                     <article className={`message ${message.role}`} key={index}>
                       <div className="speaker">{message.role === "assistant" && <span className="message-icon">{logo}</span>}{message.role === "user" ? "나" : settings.assistantName}</div>
-                      {message.role === "user" ? <div className="user-bubble">{message.content}</div> : <div className="markdown"><Markdown components={{ a: ({ children }) => <span>{children}</span>, img: ({ alt }) => <span>{alt}</span> }}>{message.content}</Markdown></div>}
+                      {message.role === "user" ? <div className="user-bubble">{message.content}</div> : <ReplyMarkdown text={message.content} />}
                     </article>
                   ))}
-                  {operation === "sending" && <span className="responding"><LoaderCircle size={16} className="spin" /> 응답 생성 중</span>}
+                  {operation === "sending" && messages[messages.length - 1].role === "user" && <span className="responding"><LoaderCircle size={16} className="spin" /> 응답 생성 중</span>}
                   <div ref={messageEnd} />
                 </div>
               )}
@@ -399,7 +474,7 @@ export function App() {
                     <summary className="composer-lock-toggle" aria-label="채팅 잠금 안내" title="채팅 잠금 안내"><LockKeyhole size={18} /></summary>
                     <div className="composer-lock-note">
                       <p>설정에서 모델을 불러오면 대화를 시작할 수 있어요.</p>
-                      <button type="button" className="primary" onClick={() => navigate("settings")}>설정으로 이동</button>
+                      <button type="button" className="primary" onClick={() => navigate("settings", "models")}>설정으로 이동</button>
                     </div>
                   </details>
                 )}
@@ -407,33 +482,60 @@ export function App() {
             </form>
           </section>
         ) : (
-          <section className="settings-screen" aria-labelledby="settings-heading">
+          <section className="settings-screen" aria-labelledby="settings-heading" ref={settingsScreen}>
             <div className="settings-content">
-              <h1 id="settings-heading">설정</h1>
+              <header className="settings-header">
+                <h1 id="settings-heading">설정</h1>
+                <div className="settings-tabs" role="tablist" aria-label="설정 탭">
+                  {settingsTabs.map(({ id, label }, index) => (
+                    <button
+                      key={id}
+                      id={`settings-tab-${id}`}
+                      type="button"
+                      role="tab"
+                      aria-selected={settingsTab === id}
+                      aria-controls={`settings-panel-${id}`}
+                      tabIndex={settingsTab === id ? 0 : -1}
+                      ref={(button) => { settingsTabButtons.current[index] = button; }}
+                      onClick={() => selectSettingsTab(id)}
+                      onKeyDown={(event) => onSettingsTabKeyDown(event, index)}
+                    >{label}</button>
+                  ))}
+                </div>
+              </header>
               <form onSubmit={(event) => {
                 event.preventDefault();
                 if (persistSettings()) setNotice("설정을 저장했습니다.");
               }}>
-                <div className="settings-group">
-                  <label htmlFor="assistant-name">AI를 부를 이름</label>
-                  <input id="assistant-name" maxLength={60} placeholder="DUM-E" value={draft.assistantName} disabled={busy} onChange={(event) => updateDraft("assistantName", event.target.value)} />
+                <div id="settings-panel-system" role="tabpanel" aria-labelledby="settings-tab-system" hidden={settingsTab !== "system"}>
+                  <div className="settings-group">
+                    <label htmlFor="assistant-name">AI를 부를 이름</label>
+                    <input id="assistant-name" maxLength={60} placeholder="DUM-E" value={draft.assistantName} disabled={busy} onChange={(event) => updateDraft("assistantName", event.target.value)} />
+                  </div>
                 </div>
-                <div className="settings-group">
-                  <label htmlFor="chat-path">채팅 모델 경로</label>
-                  <input className="path" id="chat-path" spellCheck={false} placeholder="MLX 모델 폴더 경로" value={draft.chatModelPath} disabled={busy || installingKind === "chat"} onChange={(event) => updateDraft("chatModelPath", event.target.value)} />
-                  {modelActions("chat")}
+                <div id="settings-panel-models" role="tabpanel" aria-labelledby="settings-tab-models" hidden={settingsTab !== "models"}>
+                  <div className="settings-group">
+                    <label htmlFor="chat-path">채팅 모델 경로</label>
+                    <input className="path" id="chat-path" spellCheck={false} placeholder="MLX 모델 폴더 경로" value={draft.chatModelPath} disabled={busy || installingKind === "chat"} onChange={(event) => updateDraft("chatModelPath", event.target.value)} />
+                    {modelActions("chat")}
+                  </div>
+                  <div className="settings-group">
+                    <label htmlFor="embedding-path">임베딩 모델 경로</label>
+                    <input className="path" id="embedding-path" spellCheck={false} placeholder="ONNX 파일 또는 모델 폴더 경로" value={draft.embeddingModelPath} disabled={busy || installingKind === "embedding"} onChange={(event) => updateDraft("embeddingModelPath", event.target.value)} />
+                    {modelActions("embedding")}
+                    {!desktopAvailable && <p className="field-help">모델 설치와 채팅은 데스크톱 앱에서 사용할 수 있습니다.</p>}
+                  </div>
                 </div>
-                <div className="settings-group">
-                  <label htmlFor="embedding-path">임베딩 모델 경로</label>
-                  <input className="path" id="embedding-path" spellCheck={false} placeholder="ONNX 파일 또는 모델 폴더 경로" value={draft.embeddingModelPath} disabled={busy || installingKind === "embedding"} onChange={(event) => updateDraft("embeddingModelPath", event.target.value)} />
-                  {modelActions("embedding")}
-                  {!desktopAvailable && <p className="field-help">모델 설치와 채팅은 데스크톱 앱에서 사용할 수 있습니다.</p>}
+                <div id="settings-panel-history" role="tabpanel" aria-labelledby="settings-tab-history" hidden={settingsTab !== "history"} tabIndex={0}>
+                  {settingsTab === "history" && <SavedConversations />}
                 </div>
                 {error && <p className="error" role="alert">{error}</p>}
-                <div className="settings-footer">
-                  <p role="status">{notice}</p>
-                  <button className="primary" disabled={busy} type="submit">설정 저장</button>
-                </div>
+                {(settingsTab !== "history" || notice) && (
+                  <div className="settings-footer">
+                    <p role="status">{notice}</p>
+                    {settingsTab !== "history" && <button className="primary" disabled={busy} type="submit">설정 저장</button>}
+                  </div>
+                )}
               </form>
             </div>
           </section>

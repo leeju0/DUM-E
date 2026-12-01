@@ -1,29 +1,56 @@
+use crate::chat_history;
+use crate::turn_summary::{SummaryState, TurnSummary};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     env,
     io::{BufRead, BufReader, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         atomic::{AtomicU32, Ordering},
         Arc, Mutex,
     },
 };
-use tauri::{async_runtime, AppHandle, Manager};
+use tauri::{async_runtime, ipc::Channel, AppHandle, Manager};
 
 const CHAT_WORKER: &str = include_str!("../../backend/chat_worker.py");
 const WORKER_UNAVAILABLE: &str = "WORKER_UNAVAILABLE";
+const THOUGHT_MARKERS: [(&str, &str); 2] = [
+    ("<think>", "</think>"),
+    ("<|channel>thought", "<channel|>"),
+];
 
 pub(crate) fn final_reply(reply: &str) -> &str {
+    visible_reply_start(reply).unwrap_or_default()
+}
+
+fn visible_reply_start(reply: &str) -> Option<&str> {
     let mut reply = reply.trim_start();
-    while let Some(thinking) = reply.strip_prefix("<think>") {
-        let Some((_, answer)) = thinking.split_once("</think>") else {
-            return "";
-        };
-        reply = answer.trim_start();
+    while let Some((open, close)) = THOUGHT_MARKERS.iter().copied().find(|(open, _)| reply.starts_with(*open)) {
+        reply = reply[open.len()..].split_once(close)?.1.trim_start();
     }
-    reply
+    if THOUGHT_MARKERS.iter().any(|(open, _)| open.starts_with(reply)) {
+        return None;
+    }
+    Some(reply)
+}
+
+fn visible_reply_deltas(mut emit: impl FnMut(&str)) -> impl FnMut(&str) {
+    let mut prefix = String::new();
+    let mut started = false;
+    move |delta| {
+        if started {
+            emit(delta);
+            return;
+        }
+        prefix.push_str(delta);
+        if let Some(visible) = visible_reply_start(&prefix) {
+            emit(visible);
+            prefix.clear();
+            started = true;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -122,18 +149,33 @@ impl Worker {
     }
 
     fn request(&mut self, payload: Value) -> Result<String, String> {
+        self.request_with_deltas(payload, |_| {})
+    }
+
+    fn request_with_deltas(&mut self, payload: Value, on_delta: impl FnMut(&str)) -> Result<String, String> {
         writeln!(self.stdin, "{payload}").map_err(|_| WORKER_UNAVAILABLE.to_owned())?;
-        let mut line = String::new();
-        self.stdout.read_line(&mut line).map_err(|_| WORKER_UNAVAILABLE.to_owned())?;
-        let response: Value = serde_json::from_str(&line).map_err(|_| WORKER_UNAVAILABLE.to_owned())?;
-        if let Some(error) = response["error"].as_str() {
-            return Err(error.to_owned());
-        }
-        response["result"].as_str().map(str::to_owned).ok_or_else(|| WORKER_UNAVAILABLE.to_owned())
+        read_worker_response(&mut self.stdout, on_delta)
     }
 
     fn is_running(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+fn read_worker_response(reader: &mut impl BufRead, mut on_delta: impl FnMut(&str)) -> Result<String, String> {
+    let mut line = String::new();
+    loop {
+        reader.read_line(&mut line).map_err(|_| WORKER_UNAVAILABLE.to_owned())?;
+        let response: Value = serde_json::from_str(&line).map_err(|_| WORKER_UNAVAILABLE.to_owned())?;
+        if let Some(delta) = response["delta"].as_str() {
+            on_delta(delta);
+            line.clear();
+            continue;
+        }
+        if let Some(error) = response["error"].as_str() {
+            return Err(error.to_owned());
+        }
+        return response["result"].as_str().map(str::to_owned).ok_or_else(|| WORKER_UNAVAILABLE.to_owned());
     }
 }
 
@@ -170,7 +212,9 @@ pub async fn model_status(app: AppHandle, kind: ModelKind) -> Result<Option<Stri
 
 #[tauri::command]
 pub async fn load_model(app: AppHandle, kind: ModelKind, path: String) -> Result<String, String> {
-    with_worker(app, kind, move |slot, pid| {
+    let summaries = app.state::<SummaryState>();
+    let _foreground = matches!(kind, ModelKind::Chat).then(|| summaries.prioritize());
+    let loaded_path = with_worker(app.clone(), kind, move |slot, pid| {
         if path.trim().is_empty() {
             return Err(match kind {
                 ModelKind::Chat => "INVALID_MODEL_PATH",
@@ -185,12 +229,18 @@ pub async fn load_model(app: AppHandle, kind: ModelKind, path: String) -> Result
         *slot = Some(worker);
         Ok(loaded_path)
     })
-    .await
+    .await?;
+    if matches!(kind, ModelKind::Chat) {
+        let _ = chat_history::with_history(app.clone(), chat_history::requeue_failed_summaries).await;
+    }
+    Ok(loaded_path)
 }
 
 #[tauri::command]
 pub async fn unload_model(app: AppHandle, kind: ModelKind) -> Result<(), String> {
-    with_worker(app, kind, |slot, _| {
+    let summaries = app.state::<SummaryState>();
+    let _foreground = matches!(kind, ModelKind::Chat).then(|| summaries.prioritize());
+    with_worker(app.clone(), kind, |slot, _| {
         slot.take();
         Ok(())
     })
@@ -202,13 +252,18 @@ pub async fn send_message(
     app: AppHandle,
     messages: Vec<Value>,
     assistant_name: String,
+    chunks: Channel<String>,
 ) -> Result<String, String> {
-    with_worker(app, ModelKind::Chat, move |slot, _| {
+    let summaries = app.state::<SummaryState>();
+    let _foreground = summaries.prioritize();
+    with_worker(app.clone(), ModelKind::Chat, move |slot, _| {
         let worker = slot.as_mut().ok_or_else(|| "MODEL_NOT_LOADED".to_owned())?;
-        let response = worker.request(json!({
+        let response = worker.request_with_deltas(json!({
             "command": "chat",
             "messages": messages,
             "assistantName": assistant_name,
+        }), visible_reply_deltas(|delta| {
+            let _ = chunks.send(delta.to_owned());
         }));
         if matches!(&response, Err(error) if error == WORKER_UNAVAILABLE) {
             slot.take();
@@ -224,9 +279,35 @@ pub async fn send_message(
     .await
 }
 
+pub(crate) async fn summarize_turn(
+    app: AppHandle,
+    user_input: String,
+    assistant_output: String,
+    allow_quotes: bool,
+    cancel_path: PathBuf,
+) -> Result<TurnSummary, String> {
+    with_worker(app, ModelKind::Chat, move |slot, _| {
+        if !cancel_path.is_file() {
+            return Err("SUMMARY_CANCELLED".to_owned());
+        }
+        let worker = slot.as_mut().ok_or_else(|| "MODEL_NOT_LOADED".to_owned())?;
+        let response = worker.request(json!({
+            "command": "summarize",
+            "userInput": user_input,
+            "assistantOutput": assistant_output,
+            "allowQuotes": allow_quotes,
+            "cancelPath": cancel_path,
+        }));
+        if matches!(&response, Err(error) if error == WORKER_UNAVAILABLE) {
+            slot.take();
+        }
+        serde_json::from_str(&response?).map_err(|_| "SUMMARY_UNAVAILABLE".to_owned())
+    }).await
+}
+
 #[cfg(test)]
 mod tests {
-    use super::final_reply;
+    use super::{final_reply, read_worker_response, visible_reply_deltas};
 
     #[test]
     fn hides_reasoning_without_a_final_answer() {
@@ -238,5 +319,33 @@ mod tests {
     fn preserves_think_tags_in_the_answer_body() {
         let answer = "예시입니다.\n\n`<think>내용</think>`";
         assert_eq!(final_reply(answer), answer);
+    }
+
+    #[test]
+    fn streams_only_visible_text_when_thought_tags_are_split() {
+        let mut displayed = Vec::new();
+        {
+            let mut forward = visible_reply_deltas(|text| displayed.push(text.to_owned()));
+            for chunk in [" \n<th", "ink>draft</thi", "nk>\n<|ch", "annel>thought\nmore<channel|>", "\n안녕", "하세요"] {
+                forward(chunk);
+            }
+        }
+        assert_eq!(displayed, ["안녕", "하세요"]);
+        assert_eq!(final_reply("<|channel>thought\nprivate"), "");
+    }
+
+    #[test]
+    fn reads_chunks_then_the_final_reply_without_consuming_the_next_request() {
+        let stream = concat!(
+            "{\"delta\":\"한\"}\n",
+            "{\"delta\":\"글\"}\n",
+            "{\"result\":\"한글\"}\n",
+            "{\"result\":\"next\"}\n",
+        );
+        let mut protocol = std::io::Cursor::new(stream.as_bytes());
+        let mut deltas = Vec::new();
+        assert_eq!(read_worker_response(&mut protocol, |text| deltas.push(text.to_owned())).unwrap(), "한글");
+        assert_eq!(deltas, ["한", "글"]);
+        assert_eq!(read_worker_response(&mut protocol, |_| {}).unwrap(), "next");
     }
 }
