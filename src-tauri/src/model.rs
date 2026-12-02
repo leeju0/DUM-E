@@ -1,5 +1,8 @@
 use crate::chat_history;
 use crate::turn_summary::{SummaryState, TurnSummary};
+use crate::user_profile::{
+    PendingSynthesis, ProfileOperation, ProfileOperations, ProfileSynthesis, UserProfileItem,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -123,6 +126,7 @@ struct Worker {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     path: String,
+    hd_index_key: Option<String>,
 }
 
 impl Worker {
@@ -145,7 +149,7 @@ impl Worker {
         let stdin = child.stdin.take().expect("Python stdin was configured as a pipe");
         let stdout = child.stdout.take().expect("Python stdout was configured as a pipe");
         pid.store(child.id(), Ordering::Relaxed);
-        Ok(Self { child, pid, stdin, stdout: BufReader::new(stdout), path: String::new() })
+        Ok(Self { child, pid, stdin, stdout: BufReader::new(stdout), path: String::new(), hd_index_key: None })
     }
 
     fn request(&mut self, payload: Value) -> Result<String, String> {
@@ -225,6 +229,10 @@ pub async fn load_model(app: AppHandle, kind: ModelKind, path: String) -> Result
         slot.take();
         let mut worker = Worker::spawn(kind, Arc::clone(pid))?;
         worker.path = worker.request(json!({ "command": "load", "path": path }))?;
+        if matches!(kind, ModelKind::Embedding) {
+            let key = worker.request(json!({ "command": "hd_index_key" }))?;
+            worker.hd_index_key = (!key.is_empty()).then_some(key);
+        }
         let loaded_path = worker.path.clone();
         *slot = Some(worker);
         Ok(loaded_path)
@@ -232,7 +240,11 @@ pub async fn load_model(app: AppHandle, kind: ModelKind, path: String) -> Result
     .await?;
     if matches!(kind, ModelKind::Chat) {
         let _ = chat_history::with_history(app.clone(), chat_history::requeue_failed_summaries).await;
+        let _ = chat_history::with_history(app.clone(), |connection| {
+            crate::user_profile::requeue_failed(connection)
+        }).await;
     }
+    summaries.schedule();
     Ok(loaded_path)
 }
 
@@ -250,18 +262,41 @@ pub async fn unload_model(app: AppHandle, kind: ModelKind) -> Result<(), String>
 #[tauri::command]
 pub async fn send_message(
     app: AppHandle,
-    messages: Vec<Value>,
+    chat_id: Option<String>,
+    user_input: String,
     assistant_name: String,
     chunks: Channel<String>,
 ) -> Result<String, String> {
     let summaries = app.state::<SummaryState>();
     let _foreground = summaries.prioritize();
+    let (mut context, profile) = chat_history::with_history(app.clone(), move |connection| {
+        let mut context = chat_history::recent_context(connection, chat_id.as_deref())?;
+        context.current_time = chat_history::current_time(connection)?;
+        let profile = crate::user_profile::list(connection)?;
+        Ok((context, profile))
+    })
+    .await?;
+    let memories = match recall_memories(&app, &user_input, context.turn_ids).await {
+        Ok(memories) => memories,
+        Err(error) => {
+            eprintln!("Memory retrieval unavailable: {error}");
+            Vec::new()
+        }
+    };
+    context.messages.push(chat_history::ChatMessage {
+        role: "user",
+        content: user_input,
+        occurred_at: Some(context.current_time.clone()),
+    });
     with_worker(app.clone(), ModelKind::Chat, move |slot, _| {
         let worker = slot.as_mut().ok_or_else(|| "MODEL_NOT_LOADED".to_owned())?;
         let response = worker.request_with_deltas(json!({
             "command": "chat",
-            "messages": messages,
+            "messages": context.messages,
+            "memories": memories,
             "assistantName": assistant_name,
+            "currentTime": context.current_time,
+            "profile": profile,
         }), visible_reply_deltas(|delta| {
             let _ = chunks.send(delta.to_owned());
         }));
@@ -277,6 +312,53 @@ pub async fn send_message(
         })
     })
     .await
+}
+
+async fn recall_memories(
+    app: &AppHandle, query: &str, exclude_ids: Vec<i64>,
+) -> Result<Vec<chat_history::RetrievedMemory>, String> {
+    let Some(key) = hd_index_key(app.clone()).await? else {
+        return Ok(Vec::new());
+    };
+    let codes = encode_hd(app.clone(), key.clone(), query.to_owned(), true, None).await?;
+    chat_history::with_history(app.clone(), move |connection| {
+        chat_history::relevant_memories(connection, &key, &codes, &exclude_ids)
+    }).await
+}
+
+pub(crate) async fn hd_index_key(app: AppHandle) -> Result<Option<String>, String> {
+    with_worker(app, ModelKind::Embedding, |slot, _| {
+        Ok(slot.as_ref().and_then(|worker| worker.hd_index_key.clone()))
+    }).await
+}
+
+pub(crate) async fn encode_hd(
+    app: AppHandle, key: String, text: String, is_query: bool, cancel_path: Option<PathBuf>,
+) -> Result<Vec<u8>, String> {
+    with_worker(app, ModelKind::Embedding, move |slot, _| {
+        if cancel_path.as_ref().is_some_and(|path| !path.is_file()) {
+            return Err("SUMMARY_CANCELLED".to_owned());
+        }
+        let worker = slot.as_mut().filter(|worker| worker.hd_index_key.as_deref() == Some(key.as_str()))
+            .ok_or_else(|| "HD_ENCODER_UNAVAILABLE".to_owned())?;
+        let response = worker.request(json!({
+            "command": "embed_hd",
+            "text": text,
+            "isQuery": is_query,
+            "cancelPath": cancel_path,
+        }));
+        if matches!(&response, Err(error) if error == WORKER_UNAVAILABLE) {
+            slot.take();
+        }
+        let hex = response?;
+        if hex.is_empty() || hex.len() % (chat_history::HD_CHUNK_BYTES * 2) != 0 {
+            return Err("HD_EMBEDDING_FAILED".to_owned());
+        }
+        hex.as_bytes().chunks_exact(2).map(|pair| {
+            std::str::from_utf8(pair).ok().and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                .ok_or_else(|| "HD_EMBEDDING_FAILED".to_owned())
+        }).collect()
+    }).await
 }
 
 pub(crate) async fn summarize_turn(
@@ -303,6 +385,61 @@ pub(crate) async fn summarize_turn(
         }
         serde_json::from_str(&response?).map_err(|_| "SUMMARY_UNAVAILABLE".to_owned())
     }).await
+}
+
+pub(crate) async fn extract_user_profile(
+    app: AppHandle,
+    user_input: String,
+    existing_items: Vec<UserProfileItem>,
+    cancel_path: PathBuf,
+) -> Result<Vec<ProfileOperation>, String> {
+    with_worker(app, ModelKind::Chat, move |slot, _| {
+        if !cancel_path.is_file() {
+            return Err("SUMMARY_CANCELLED".to_owned());
+        }
+        let worker = slot.as_mut().ok_or_else(|| "MODEL_NOT_LOADED".to_owned())?;
+        let response = worker.request(json!({
+            "command": "extract_profile",
+            "userInput": user_input,
+            "existingItems": existing_items,
+            "cancelPath": cancel_path,
+        }));
+        if matches!(&response, Err(error) if error == WORKER_UNAVAILABLE) {
+            slot.take();
+        }
+        let parsed: ProfileOperations = serde_json::from_str(&response?)
+            .map_err(|_| "PROFILE_EXTRACTION_UNAVAILABLE".to_owned())?;
+        Ok(parsed.items)
+    })
+    .await
+}
+
+pub(crate) async fn synthesize_user_profile(
+    app: AppHandle,
+    pending: &PendingSynthesis,
+    cancel_path: PathBuf,
+) -> Result<ProfileSynthesis, String> {
+    let category = pending.category.clone();
+    let tag = pending.tag.clone();
+    let observations = pending.observations.clone();
+    with_worker(app, ModelKind::Chat, move |slot, _| {
+        if !cancel_path.is_file() {
+            return Err("SUMMARY_CANCELLED".to_owned());
+        }
+        let worker = slot.as_mut().ok_or_else(|| "MODEL_NOT_LOADED".to_owned())?;
+        let response = worker.request(json!({
+            "command": "synthesize_profile",
+            "category": category,
+            "tag": tag,
+            "observations": observations,
+            "cancelPath": cancel_path,
+        }));
+        if matches!(&response, Err(error) if error == WORKER_UNAVAILABLE) {
+            slot.take();
+        }
+        serde_json::from_str(&response?).map_err(|_| "PROFILE_SYNTHESIS_UNAVAILABLE".to_owned())
+    })
+    .await
 }
 
 #[cfg(test)]

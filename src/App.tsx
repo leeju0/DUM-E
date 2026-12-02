@@ -5,21 +5,23 @@ import Markdown from "react-markdown";
 import { ChatHistory } from "./ChatHistory";
 import { MemoryStatus } from "./MemoryStatus";
 import { SavedConversations } from "./SavedConversations";
+import { UserProfile } from "./UserProfile";
 import { deleteChat, getChatMessages, listChats, renameChat, saveChatTurn, watchTurnSummaryStatus } from "./chatHistoryApi";
 import type { ChatSummary } from "./chatHistoryApi";
-import { cancelModelInstall, defaultModelInstalled, defaultModels, desktopAvailable, generateReply, getLoadedModel, installModel, loadModel, modelError, openModelPage, removeDefaultModel, unloadModel } from "./model";
+import { cancelModelInstall, defaultModelInstalled, defaultModels, desktopAvailable, generateReply, getLoadedModel, installModel, loadAllModels, loadModel, modelError, openModelPage, removeDefaultModel, unloadAllModels, unloadModel } from "./model";
 import type { DownloadProgress, Message } from "./model";
 import { modelPathKey, readSettings, saveInstalledModelPath, saveSettings } from "./settings";
 import type { ModelKind, Settings } from "./settings";
 
 type Screen = "chat" | "settings";
 type ModelAction = "loading" | "unloading";
-type Operation = "sending" | `${ModelAction | "removing"}-${ModelKind}`;
+type Operation = "sending" | `${ModelAction | "removing"}-${ModelKind}` | "loading-all" | "unloading-all";
 type ModelConfirmation = { kind: ModelKind; action: "remove" | "reinstall" };
 
 const settingsTabs = [
   { id: "system", label: "시스템 설정" },
   { id: "models", label: "모델 설정" },
+  { id: "profile", label: "사용자 정보" },
   { id: "history", label: "저장된 대화" },
 ] as const;
 type SettingsTab = (typeof settingsTabs)[number]["id"];
@@ -203,6 +205,33 @@ export function App() {
     }
   }
 
+  async function changeAllModels(action: ModelAction) {
+    if (busy || installingKind) return;
+    const next = action === "loading" ? persistSettings() : settings;
+    if (!next) return;
+    setError("");
+    setNotice("");
+    setModelConfirmation(null);
+    setOperation(`${action}-all`);
+    try {
+      const results = action === "loading"
+        ? await loadAllModels({ chat: next.chatModelPath, embedding: next.embeddingModelPath })
+        : await unloadAllModels();
+      const current = await Promise.all([
+        getLoadedModel("chat").catch(() => loadedModels.chat),
+        getLoadedModel("embedding").catch(() => loadedModels.embedding),
+      ]);
+      setLoadedModels({ chat: current[0], embedding: current[1] });
+      const failed = (["chat", "embedding"] as const).filter((kind) => results[kind].status === "rejected");
+      if (failed.length) {
+        const errorFor = (kind: ModelKind) => modelError((results[kind] as PromiseRejectedResult).reason);
+        setError(failed.map((kind) => `${modelLabels[kind]}: ${errorFor(kind)}`).join("\n"));
+      }
+    } finally {
+      setOperation(null);
+    }
+  }
+
   async function installDefaultModel(kind: ModelKind, replaceExisting = false) {
     if (busy || installingKind || !desktopAvailable) return;
     setError("");
@@ -362,10 +391,7 @@ export function App() {
     }
 
     try {
-      const context = next.filter((message, index) => (
-        message.role === "assistant" ? message.content !== "" : next[index + 1]?.content !== ""
-      ));
-      const reply = await generateReply(context, settings.assistantName, (delta) => {
+      const reply = await generateReply(selectedChatId, content, settings.assistantName, (delta) => {
         pendingCharacters.push(...Array.from(delta));
         if (paintFrame === null) showNextReplyText();
       }).finally(stopPaintingReply);
@@ -514,6 +540,14 @@ export function App() {
                   </div>
                 </div>
                 <div id="settings-panel-models" role="tabpanel" aria-labelledby="settings-tab-models" hidden={settingsTab !== "models"}>
+                  <div className="model-batch-actions">
+                    <button className="primary" type="button" disabled={!desktopAvailable || busy || installingKind !== null || !!loadedModels.chat || !!loadedModels.embedding || !draft.chatModelPath.trim() || !draft.embeddingModelPath.trim()} onClick={() => void changeAllModels("loading")}>
+                      {operation === "loading-all" && <LoaderCircle size={15} className="spin" />}{operation === "loading-all" ? "모두 로드 중" : "모두 로드"}
+                    </button>
+                    <button className="secondary" type="button" disabled={!desktopAvailable || busy || installingKind !== null || (!loadedModels.chat && !loadedModels.embedding)} onClick={() => void changeAllModels("unloading")}>
+                      {operation === "unloading-all" && <LoaderCircle size={15} className="spin" />}{operation === "unloading-all" ? "모두 언로드 중" : "모두 언로드"}
+                    </button>
+                  </div>
                   <div className="settings-group">
                     <label htmlFor="chat-path">채팅 모델 경로</label>
                     <input className="path" id="chat-path" spellCheck={false} placeholder="MLX 모델 폴더 경로" value={draft.chatModelPath} disabled={busy || installingKind === "chat"} onChange={(event) => updateDraft("chatModelPath", event.target.value)} />
@@ -522,6 +556,7 @@ export function App() {
                   <div className="settings-group">
                     <label htmlFor="embedding-path">임베딩 모델 경로</label>
                     <input className="path" id="embedding-path" spellCheck={false} placeholder="ONNX 파일 또는 모델 폴더 경로" value={draft.embeddingModelPath} disabled={busy || installingKind === "embedding"} onChange={(event) => updateDraft("embeddingModelPath", event.target.value)} />
+                    {!loadedModels.embedding && <p className="field-help">채팅방을 넘어 저장된 기억을 검색하려면 기본 임베딩 모델을 로드해 주세요.</p>}
                     {modelActions("embedding")}
                     {!desktopAvailable && <p className="field-help">모델 설치와 채팅은 데스크톱 앱에서 사용할 수 있습니다.</p>}
                   </div>
@@ -529,11 +564,14 @@ export function App() {
                 <div id="settings-panel-history" role="tabpanel" aria-labelledby="settings-tab-history" hidden={settingsTab !== "history"} tabIndex={0}>
                   {settingsTab === "history" && <SavedConversations />}
                 </div>
+                <div id="settings-panel-profile" role="tabpanel" aria-labelledby="settings-tab-profile" hidden={settingsTab !== "profile"} tabIndex={0}>
+                  {settingsTab === "profile" && <UserProfile />}
+                </div>
                 {error && <p className="error" role="alert">{error}</p>}
-                {(settingsTab !== "history" || notice) && (
+                {(["system", "models"].includes(settingsTab) || notice) && (
                   <div className="settings-footer">
                     <p role="status">{notice}</p>
-                    {settingsTab !== "history" && <button className="primary" disabled={busy} type="submit">설정 저장</button>}
+                    {["system", "models"].includes(settingsTab) && <button className="primary" disabled={busy} type="submit">설정 저장</button>}
                   </div>
                 )}
               </form>

@@ -1,6 +1,6 @@
-use crate::{chat_history, model::{self, ModelState}};
+use crate::{chat_history, model::{self, ModelState}, user_profile};
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::Mutex, time::Duration};
+use std::{future::Future, path::PathBuf, sync::Mutex, time::Duration};
 use tauri::{async_runtime, AppHandle, Emitter, Manager};
 use tempfile::{NamedTempFile, TempPath};
 use tokio::sync::Notify;
@@ -59,6 +59,10 @@ impl SummaryState {
     fn is_active(&self) -> bool {
         self.priority.lock().unwrap().cancel_file.is_some()
     }
+
+    fn has_foreground(&self) -> bool {
+        self.priority.lock().unwrap().foreground != 0
+    }
 }
 
 impl Drop for Foreground<'_> {
@@ -99,37 +103,158 @@ pub(crate) fn start(app: AppHandle) {
 }
 
 async fn process_pending(app: &AppHandle, state: &SummaryState) -> Result<(), String> {
-    while app.state::<ModelState>().process_ids()[0] != 0 {
-        let Some(turn) = chat_history::with_history(app.clone(), chat_history::next_pending_turn).await? else {
+    let mut index_available = true;
+    while !state.has_foreground() {
+        let indexed = if index_available {
+            match index_next_memory(app, state).await {
+                Ok(indexed) => indexed,
+                Err(error) if matches!(error.as_str(), chat_history::CHAT_HISTORY_UNAVAILABLE | SUMMARY_TEMPFILE_UNAVAILABLE) => return Err(error),
+                Err(error) => {
+                    eprintln!("Memory indexing paused: {error}");
+                    index_available = false;
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        let summarized = summarize_next_turn(app, state).await?;
+        let profiled = extract_next_profile(app, state).await?;
+        let synthesized = synthesize_next_profile(app, state).await?;
+        if !indexed && !summarized && !profiled && !synthesized {
             break;
-        };
-        let Some(run) = state.begin().map_err(|error| {
-            eprintln!("Could not create the summary cancellation file: {error}");
-            SUMMARY_TEMPFILE_UNAVAILABLE.to_owned()
-        })? else {
-            break;
-        };
-        let _ = app.emit("turn-summary-status", true);
-        let result = model::summarize_turn(
-            app.clone(), turn.user_input, turn.assistant_output, turn.has_original, run.path.clone(),
-        ).await;
-        let cancelled = !run.path.is_file();
-        drop(run);
-        let _ = app.emit("turn-summary-status", false);
-
-        let summary = match result {
-            Err(ref error) if matches!(error.as_str(), "SUMMARY_CANCELLED" | "MODEL_NOT_LOADED") => break,
-            _ if cancelled => break,
-            Err(ref error) if matches!(error.as_str(), "SUMMARY_UNAVAILABLE" | "GENERATION_FAILED") => None,
-            result => Some(result?),
-        };
-        if chat_history::with_history(app.clone(), move |connection| {
-            chat_history::save_turn_summary(connection, turn.id, summary.as_ref())
-        }).await? {
-            chat_history::notify_summaries_changed(app, &turn.chat_id);
         }
     }
     Ok(())
+}
+
+async fn extract_next_profile(app: &AppHandle, state: &SummaryState) -> Result<bool, String> {
+    if app.state::<ModelState>().process_ids()[0] == 0 || state.has_foreground() {
+        return Ok(false);
+    }
+    let Some(turn) = chat_history::with_history(app.clone(), |connection| {
+        user_profile::next_pending_turn(connection)
+    }).await? else {
+        return Ok(false);
+    };
+    let existing = chat_history::with_history(app.clone(), |connection| {
+        user_profile::list(connection)
+    }).await?;
+    let operations = match run_when_idle(app, state, |cancel_path| {
+        model::extract_user_profile(app.clone(), turn.user_input.clone(), existing, cancel_path)
+    }).await {
+        Ok(Some(operations)) => operations,
+        Ok(None) => return Ok(false),
+        Err(error) if error == "MODEL_NOT_LOADED" => return Ok(false),
+        Err(error) if matches!(error.as_str(), "PROFILE_EXTRACTION_UNAVAILABLE" | "GENERATION_FAILED") => {
+            eprintln!("User profile extraction skipped: {error}");
+            chat_history::with_history(app.clone(), move |connection| {
+                user_profile::mark_failed(connection, turn.id)
+            }).await?;
+            return Ok(true);
+        }
+        Err(error) => return Err(error),
+    };
+    let changed = chat_history::with_history(app.clone(), move |connection| {
+        user_profile::apply_operations(connection, &turn, &operations)
+    }).await?;
+    if changed {
+        user_profile::notify_changed(app);
+    }
+    Ok(true)
+}
+
+async fn synthesize_next_profile(app: &AppHandle, state: &SummaryState) -> Result<bool, String> {
+    if app.state::<ModelState>().process_ids()[0] == 0 || state.has_foreground() {
+        return Ok(false);
+    }
+    let Some(pending) = chat_history::with_history(app.clone(), |connection| {
+        user_profile::next_synthesis(connection)
+    }).await? else {
+        return Ok(false);
+    };
+    let synthesis = match run_when_idle(app, state, |cancel_path| {
+        model::synthesize_user_profile(app.clone(), &pending, cancel_path)
+    }).await {
+        Ok(Some(synthesis)) => synthesis,
+        Ok(None) => return Ok(false),
+        Err(error) if error == "MODEL_NOT_LOADED" => return Ok(false),
+        Err(error) if matches!(error.as_str(), "PROFILE_SYNTHESIS_UNAVAILABLE" | "GENERATION_FAILED") => {
+            eprintln!("User profile synthesis deferred: {error}");
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    let changed = chat_history::with_history(app.clone(), move |connection| {
+        user_profile::save_synthesis(connection, &pending, &synthesis.gist, &synthesis.text)
+    }).await?;
+    if changed {
+        user_profile::notify_changed(app);
+    }
+    Ok(changed)
+}
+
+async fn summarize_next_turn(app: &AppHandle, state: &SummaryState) -> Result<bool, String> {
+    if app.state::<ModelState>().process_ids()[0] == 0 || state.has_foreground() {
+        return Ok(false);
+    }
+    let Some(turn) = chat_history::with_history(app.clone(), chat_history::next_pending_turn).await? else {
+        return Ok(false);
+    };
+    let summary = match run_when_idle(app, state, |cancel_path| {
+        model::summarize_turn(app.clone(), turn.user_input, turn.assistant_output, turn.has_original, cancel_path)
+    }).await {
+        Ok(Some(summary)) => Some(summary),
+        Ok(None) => return Ok(false),
+        Err(error) if error == "MODEL_NOT_LOADED" => return Ok(false),
+        Err(error) if matches!(error.as_str(), "SUMMARY_UNAVAILABLE" | "GENERATION_FAILED") => None,
+        Err(error) => return Err(error),
+    };
+    if chat_history::with_history(app.clone(), move |connection| {
+        chat_history::save_turn_summary(connection, turn.id, summary.as_ref())
+    }).await? {
+        chat_history::notify_summaries_changed(app, &turn.chat_id);
+    }
+    Ok(true)
+}
+
+async fn index_next_memory(app: &AppHandle, state: &SummaryState) -> Result<bool, String> {
+    let Some(key) = model::hd_index_key(app.clone()).await? else { return Ok(false); };
+    let pending_key = key.clone();
+    let Some(memory) = chat_history::with_history(app.clone(), move |connection| {
+        chat_history::next_memory_to_index(connection, &pending_key)
+    }).await? else { return Ok(false); };
+
+    let text = format!("User: {}\nAssistant: {}", memory.summary.user, memory.summary.assistant);
+    let Some(codes) = run_when_idle(app, state, |cancel_path| {
+        model::encode_hd(app.clone(), key.clone(), text, false, Some(cancel_path))
+    }).await? else { return Ok(false); };
+    chat_history::with_history(app.clone(), move |connection| {
+        chat_history::save_memory_vector(connection, &memory, &key, &codes)
+    }).await?;
+    Ok(true)
+}
+
+async fn run_when_idle<T, F>(
+    app: &AppHandle, state: &SummaryState, work: impl FnOnce(PathBuf) -> F,
+) -> Result<Option<T>, String>
+where
+    F: Future<Output = Result<T, String>>,
+{
+    let Some(run) = state.begin().map_err(|error| {
+        eprintln!("Could not create the memory cancellation file: {error}");
+        SUMMARY_TEMPFILE_UNAVAILABLE.to_owned()
+    })? else { return Ok(None); };
+    let _ = app.emit("turn-summary-status", true);
+    let result = work(run.path.clone()).await;
+    let cancelled = !run.path.is_file();
+    drop(run);
+    let _ = app.emit("turn-summary-status", false);
+    if cancelled || matches!(&result, Err(error) if error == "SUMMARY_CANCELLED") {
+        Ok(None)
+    } else {
+        result.map(Some)
+    }
 }
 
 #[cfg(test)]

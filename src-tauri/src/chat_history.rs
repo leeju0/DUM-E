@@ -1,11 +1,14 @@
 use crate::model::final_reply;
-use crate::turn_summary::{SummaryState, TurnSummary};
+use crate::{turn_summary::{SummaryState, TurnSummary}, user_profile};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
-use std::{fs, path::Path, time::Duration};
+use std::{cmp::Reverse, collections::BinaryHeap, fs, path::Path, time::Duration};
 use tauri::{async_runtime, AppHandle, Emitter, Manager};
 
 pub(crate) const CHAT_HISTORY_UNAVAILABLE: &str = "CHAT_HISTORY_UNAVAILABLE";
+pub(crate) const HD_CHUNK_BYTES: usize = 376;
+const MAX_MEMORY_RESULTS: usize = 5;
+const MAX_MEMORY_DISTANCE: u32 = 580;
 
 #[derive(Debug, PartialEq, Serialize)]
 pub struct ChatSummary {
@@ -14,9 +17,31 @@ pub struct ChatSummary {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChatMessage {
-    role: &'static str,
-    content: String,
+    pub(crate) role: &'static str,
+    pub(crate) content: String,
+    pub(crate) occurred_at: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct ChatContext {
+    pub messages: Vec<ChatMessage>,
+    pub turn_ids: Vec<i64>,
+    pub current_time: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RetrievedMemory {
+    occurred_at: String,
+    user: String,
+    assistant: String,
+}
+
+pub(crate) struct UnindexedMemory {
+    pub id: i64,
+    pub summary: TurnSummary,
 }
 
 pub(crate) struct PendingTurn {
@@ -31,6 +56,7 @@ pub(crate) struct PendingTurn {
 #[serde(rename_all = "camelCase")]
 pub struct SavedTurn {
     id: i64,
+    chat_id: String,
     created_at: String,
     summary: Option<TurnSummary>,
     legacy: bool,
@@ -65,6 +91,8 @@ fn open(path: &Path) -> rusqlite::Result<Connection> {
              user_summary TEXT NOT NULL,
              assistant_summary TEXT NOT NULL,
              summary_format INTEGER NOT NULL DEFAULT 0,
+             hd_bin BLOB,
+             hd_bin_model TEXT,
              created_at DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
          );
          CREATE INDEX IF NOT EXISTS summaries_by_chat ON saved_turn_summaries(chat_id, interaction_id);
@@ -72,12 +100,23 @@ fn open(path: &Path) -> rusqlite::Result<Connection> {
              interaction_id INTEGER PRIMARY KEY REFERENCES interactions(id) ON DELETE CASCADE
          );",
     )?;
-    if !has_summary_format(&connection)? || has_legacy_summaries(&connection)? {
+    user_profile::prepare(&connection)?;
+    if !has_summary_column(&connection, "summary_format")?
+        || !has_summary_column(&connection, "hd_bin")?
+        || !has_summary_column(&connection, "hd_bin_model")?
+        || has_legacy_summaries(&connection)?
+    {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !has_summary_format(&transaction)? {
-            transaction.execute_batch(
-                "ALTER TABLE saved_turn_summaries ADD COLUMN summary_format INTEGER NOT NULL DEFAULT 0;",
-            )?;
+        for (column, declaration) in [
+            ("summary_format", "INTEGER NOT NULL DEFAULT 0"),
+            ("hd_bin", "BLOB"),
+            ("hd_bin_model", "TEXT"),
+        ] {
+            if !has_summary_column(&transaction, column)? {
+                transaction.execute_batch(&format!(
+                    "ALTER TABLE saved_turn_summaries ADD COLUMN {column} {declaration};",
+                ))?;
+            }
         }
         if has_legacy_summaries(&transaction)? {
             transaction.execute_batch(
@@ -96,10 +135,10 @@ fn open(path: &Path) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
-fn has_summary_format(connection: &Connection) -> rusqlite::Result<bool> {
+fn has_summary_column(connection: &Connection, column: &str) -> rusqlite::Result<bool> {
     connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('saved_turn_summaries') WHERE name = 'summary_format')",
-        [], |row| row.get(0),
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('saved_turn_summaries') WHERE name = ?1)",
+        [column], |row| row.get(0),
     )
 }
 
@@ -156,6 +195,8 @@ pub(crate) fn save_turn_summary(
     let migrated = transaction.execute(
         "UPDATE saved_turn_summaries SET user_summary = COALESCE(?2, user_summary),
          assistant_summary = COALESCE(?3, assistant_summary),
+         hd_bin = CASE WHEN ?4 = 2 THEN NULL ELSE hd_bin END,
+         hd_bin_model = CASE WHEN ?4 = 2 THEN NULL ELSE hd_bin_model END,
          summary_format = CASE WHEN ?4 = -1 AND summary_format = 1 THEN -2 ELSE ?4 END
          WHERE interaction_id = ?1 AND summary_format IN (0, 1)",
         params![id, user, assistant, format],
@@ -171,6 +212,88 @@ pub(crate) fn save_turn_summary(
     )? != 0;
     transaction.commit()?;
     Ok(saved)
+}
+
+pub(crate) fn next_memory_to_index(connection: &Connection, key: &str) -> rusqlite::Result<Option<UnindexedMemory>> {
+    connection.query_row(
+        "SELECT interaction_id, user_summary, assistant_summary FROM saved_turn_summaries
+         WHERE summary_format IN (-2, 1, 2) AND (hd_bin IS NULL OR hd_bin_model IS NOT ?1)
+         ORDER BY interaction_id DESC LIMIT 1",
+        [key],
+        |row| Ok(UnindexedMemory {
+            id: row.get(0)?,
+            summary: TurnSummary { user: row.get(1)?, assistant: row.get(2)? },
+        }),
+    ).optional()
+}
+
+pub(crate) fn save_memory_vector(
+    connection: &Connection, memory: &UnindexedMemory, key: &str, codes: &[u8],
+) -> rusqlite::Result<bool> {
+    if codes.is_empty() || codes.len() % HD_CHUNK_BYTES != 0 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(connection.execute(
+        "UPDATE saved_turn_summaries SET hd_bin = ?4, hd_bin_model = ?5
+         WHERE interaction_id = ?1 AND user_summary = ?2 AND assistant_summary = ?3
+         AND summary_format IN (-2, 1, 2)",
+        params![memory.id, memory.summary.user, memory.summary.assistant, codes, key],
+    )? != 0)
+}
+
+pub(crate) fn relevant_memories(
+    connection: &Connection, key: &str, query: &[u8], exclude_ids: &[i64],
+) -> rusqlite::Result<Vec<RetrievedMemory>> {
+    if query.is_empty() || query.len() % HD_CHUNK_BYTES != 0 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let mut statement = connection.prepare(
+        "SELECT interaction_id, hd_bin FROM saved_turn_summaries
+         WHERE hd_bin_model = ?1 AND hd_bin IS NOT NULL AND summary_format IN (-2, 1, 2)",
+    )?;
+    let mut rows = statement.query([key])?;
+    let mut best = BinaryHeap::with_capacity(MAX_MEMORY_RESULTS + 1);
+    while let Some(row) = rows.next()? {
+        let id = row.get::<_, i64>(0)?;
+        if exclude_ids.contains(&id) {
+            continue;
+        }
+        let codes = row.get_ref(1)?.as_blob()?;
+        let chunks = codes.chunks_exact(HD_CHUNK_BYTES);
+        if !chunks.remainder().is_empty() {
+            continue;
+        }
+        let distance = chunks.flat_map(|chunk| {
+            query.chunks_exact(HD_CHUNK_BYTES).map(move |other| {
+                chunk.chunks_exact(8).zip(other.chunks_exact(8)).map(|(a, b)| {
+                    (u64::from_ne_bytes(a.try_into().unwrap()) ^ u64::from_ne_bytes(b.try_into().unwrap())).count_ones()
+                }).sum::<u32>()
+            })
+        }).min();
+        if let Some(distance) = distance.filter(|distance| *distance <= MAX_MEMORY_DISTANCE) {
+            best.push((distance, Reverse(id)));
+            if best.len() > MAX_MEMORY_RESULTS {
+                best.pop();
+            }
+        }
+    }
+    let mut summaries = Vec::with_capacity(best.len());
+    let mut select = connection.prepare(
+        "SELECT turn_created_at, user_summary, assistant_summary FROM saved_turn_summaries
+         WHERE interaction_id = ?1 AND hd_bin_model = ?2",
+    )?;
+    for (_, Reverse(id)) in best.into_sorted_vec() {
+        if let Some(summary) = select.query_row(params![id, key], |row| {
+            Ok(RetrievedMemory {
+                occurred_at: row.get(0)?,
+                user: row.get(1)?,
+                assistant: row.get(2)?,
+            })
+        }).optional()? {
+            summaries.push(summary);
+        }
+    }
+    Ok(summaries)
 }
 
 fn remove_turn_summary(connection: &mut Connection, chat_id: &str, id: i64) -> rusqlite::Result<()> {
@@ -207,29 +330,57 @@ fn saved_chats(connection: &Connection) -> rusqlite::Result<Vec<ChatSummary>> {
 
 fn saved_turns(connection: &Connection, chat_id: &str) -> rusqlite::Result<Vec<SavedTurn>> {
     let mut statement = connection.prepare(
-        "SELECT interaction_id, turn_created_at, user_summary, assistant_summary, summary_format
+        "SELECT interaction_id, chat_id, turn_created_at, user_summary, assistant_summary, summary_format
          FROM saved_turn_summaries WHERE chat_id = ?1
          UNION ALL
-         SELECT i.id, i.created_at, NULL, NULL, NULL FROM interactions i WHERE i.session_id = ?1
+         SELECT i.id, i.session_id, i.created_at, NULL, NULL, NULL FROM interactions i WHERE i.session_id = ?1
          AND NOT EXISTS (SELECT 1 FROM saved_turn_summaries s WHERE s.interaction_id = i.id)
          AND NOT EXISTS (SELECT 1 FROM excluded_turn_summaries x WHERE x.interaction_id = i.id)
          ORDER BY 1",
     )?;
     let rows = statement.query_map([chat_id], |row| {
-        let format: Option<i64> = row.get(4)?;
+        let format: Option<i64> = row.get(5)?;
         let legacy = matches!(format, Some(1 | -2));
         let summary = if format == Some(2) || legacy {
-            Some(TurnSummary { user: row.get(2)?, assistant: row.get(3)? })
+            Some(TurnSummary { user: row.get(3)?, assistant: row.get(4)? })
         } else {
             None
         };
         Ok(SavedTurn {
             id: row.get(0)?,
-            created_at: row.get(1)?,
+            chat_id: row.get(1)?,
+            created_at: row.get(2)?,
             summary,
             legacy,
             failed: format == Some(-1),
             can_delete: format.is_some(),
+        })
+    })?;
+    rows.collect()
+}
+
+fn saved_memories(connection: &Connection) -> rusqlite::Result<Vec<SavedTurn>> {
+    let mut statement = connection.prepare(
+        "SELECT interaction_id, chat_id, turn_created_at, user_summary, assistant_summary, summary_format
+         FROM saved_turn_summaries
+         ORDER BY turn_created_at DESC, interaction_id DESC",
+    )?;
+    let rows = statement.query_map([], |row| {
+        let format: i64 = row.get(5)?;
+        let legacy = matches!(format, 1 | -2);
+        let summary = if format == 2 || legacy {
+            Some(TurnSummary { user: row.get(3)?, assistant: row.get(4)? })
+        } else {
+            None
+        };
+        Ok(SavedTurn {
+            id: row.get(0)?,
+            chat_id: row.get(1)?,
+            created_at: row.get(2)?,
+            summary,
+            legacy,
+            failed: format == -1,
+            can_delete: true,
         })
     })?;
     rows.collect()
@@ -255,10 +406,62 @@ fn messages(connection: &Connection, id: &str) -> rusqlite::Result<Vec<ChatMessa
     let mut messages = Vec::new();
     for pair in pairs {
         let (user, assistant) = pair?;
-        messages.push(ChatMessage { role: "user", content: user });
-        messages.push(ChatMessage { role: "assistant", content: final_reply(&assistant).to_owned() });
+        messages.push(ChatMessage {
+            role: "user",
+            content: user,
+            occurred_at: None,
+        });
+        messages.push(ChatMessage {
+            role: "assistant",
+            content: final_reply(&assistant).to_owned(),
+            occurred_at: None,
+        });
     }
     Ok(messages)
+}
+
+pub(crate) fn recent_context(
+    connection: &Connection,
+    chat_id: Option<&str>,
+) -> rusqlite::Result<ChatContext> {
+    let mut context = ChatContext::default();
+    let Some(chat_id) = chat_id else { return Ok(context); };
+    let mut statement = connection.prepare(
+        "SELECT id, user_input, assistant_output, created_at
+         FROM interactions WHERE session_id = ?1 ORDER BY id DESC",
+    )?;
+    let mut rows = statement.query([chat_id])?;
+    while context.turn_ids.len() < 2 {
+        let Some(row) = rows.next()? else { break; };
+        let user: String = row.get(1)?;
+        let output: String = row.get(2)?;
+        let occurred_at: String = row.get(3)?;
+        let reply = final_reply(&output);
+        if user.trim().is_empty() || reply.trim().is_empty() {
+            continue;
+        }
+        context.turn_ids.push(row.get(0)?);
+        context.messages.push(ChatMessage {
+            role: "assistant",
+            content: reply.to_owned(),
+            occurred_at: Some(occurred_at.clone()),
+        });
+        context.messages.push(ChatMessage {
+            role: "user",
+            content: user,
+            occurred_at: Some(occurred_at),
+        });
+    }
+    context.messages.reverse();
+    Ok(context)
+}
+
+pub(crate) fn current_time(connection: &Connection) -> rusqlite::Result<String> {
+    connection.query_row(
+        "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+        [],
+        |row| row.get(0),
+    )
 }
 
 fn normalized_title(text: &str) -> String {
@@ -380,6 +583,11 @@ pub async fn list_turn_summaries(app: AppHandle, chat_id: String) -> Result<Vec<
     with_history(app, move |connection| saved_turns(connection, &chat_id)).await
 }
 
+#[tauri::command]
+pub async fn list_saved_memories(app: AppHandle) -> Result<Vec<SavedTurn>, String> {
+    with_history(app, |connection| saved_memories(connection)).await
+}
+
 pub(crate) fn notify_summaries_changed(app: &AppHandle, chat_id: &str) {
     let _ = app.emit("turn-summaries-changed", chat_id);
 }
@@ -411,6 +619,78 @@ pub async fn delete_chat(app: AppHandle, chat_id: String) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_memory_from_other_chats_and_excludes_recent_or_deleted_summaries() {
+        let mut db = open(Path::new(":memory:")).unwrap();
+        let note = TurnSummary { user: "초록색을 좋아한다고 말함.".into(), assistant: String::new() };
+        let archived = append_turn(&mut db, None, "초록색이 좋아", "기억할게요").unwrap();
+        let old = next_pending_turn(&mut db).unwrap().unwrap().id;
+        save_turn_summary(&mut db, old, Some(&note)).unwrap();
+        let indexed = next_memory_to_index(&db, "encoder-a").unwrap().unwrap();
+        assert_eq!(indexed.id, old);
+        let mut multiple_chunks = vec![255; 376];
+        multiple_chunks.extend([0; 376]);
+        assert!(save_memory_vector(&db, &indexed, "encoder-a", &multiple_chunks).unwrap());
+        let active = append_turn(&mut db, None, "첫째", "답변").unwrap();
+        append_turn(&mut db, Some(&active.id), "둘째", "답변").unwrap();
+        append_turn(&mut db, Some(&active.id), "셋째", "답변").unwrap();
+        let recent = recent_context(&db, Some(&active.id)).unwrap();
+        assert_eq!(recent.messages.iter().map(|message| message.content.as_str()).collect::<Vec<_>>(),
+            ["둘째", "답변", "셋째", "답변"]);
+        assert!(recent.messages.iter().all(|message| message.occurred_at.as_deref().is_some_and(|time| time.ends_with('Z'))));
+        assert!(current_time(&db).unwrap().ends_with('Z'));
+        let recent_id = recent.turn_ids[0];
+        save_turn_summary(&mut db, recent_id, Some(&note)).unwrap();
+        let current = next_memory_to_index(&db, "encoder-a").unwrap().unwrap();
+        assert!(save_memory_vector(&db, &current, "encoder-a", &[0; 376]).unwrap());
+        delete(&mut db, &archived.id).unwrap();
+
+        let matched = relevant_memories(&db, "encoder-a", &[0; 376], &recent.turn_ids).unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].user, note.user);
+        assert!(matched[0].occurred_at.ends_with('Z'));
+        assert!(relevant_memories(&db, "encoder-b", &[0; 376], &[]).unwrap().is_empty());
+        assert!(relevant_memories(&db, "encoder-a", &[255; 376], &[old]).unwrap().is_empty());
+        remove_turn_summary(&mut db, &archived.id, old).unwrap();
+        assert!(!save_memory_vector(&db, &indexed, "encoder-a", &[0; 376]).unwrap());
+        assert!(relevant_memories(&db, "encoder-a", &[0; 376], &recent.turn_ids).unwrap().is_empty());
+    }
+
+    #[test]
+    fn backfills_preexisting_summary_rows_and_caps_memory_results() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("chats.sqlite3");
+        let mut db = open(&path).unwrap();
+        db.execute_batch(
+            "ALTER TABLE saved_turn_summaries DROP COLUMN hd_bin;
+             ALTER TABLE saved_turn_summaries DROP COLUMN hd_bin_model;",
+        ).unwrap();
+        db.execute(
+            "INSERT INTO saved_turn_summaries
+             (interaction_id, chat_id, chat_title, turn_created_at, user_summary, assistant_summary, summary_format)
+             VALUES (1, 'old', 'Old chat', '2026-12-01', 'Old note', '', 2)",
+            [],
+        ).unwrap();
+        drop(db);
+        db = open(&path).unwrap();
+        let existing = next_memory_to_index(&db, "encoder-a").unwrap().unwrap();
+        assert_eq!(existing.summary.user, "Old note");
+        assert!(save_memory_vector(&db, &existing, "encoder-a", &[1; 376]).unwrap());
+        for id in 2..=7 {
+            db.execute(
+                "INSERT INTO saved_turn_summaries
+                 (interaction_id, chat_id, chat_title, turn_created_at, user_summary, assistant_summary,
+                  summary_format, hd_bin, hd_bin_model)
+                 VALUES (?1, 'old', 'Old chat', '2026-12-01', ?2, '', 2, ?3, 'encoder-a')",
+                params![id, id.to_string(), &[0_u8; 376]],
+            ).unwrap();
+        }
+        let memories = relevant_memories(&db, "encoder-a", &[0; 376], &[]).unwrap();
+        assert_eq!(memories.iter().map(|note| note.user.as_str()).collect::<Vec<_>>(), ["7", "6", "5", "4", "3"]);
+        assert!(next_memory_to_index(&db, "encoder-a").unwrap().is_none());
+        assert!(next_memory_to_index(&db, "encoder-b").unwrap().is_some());
+    }
 
     #[test]
     fn turn_summary_survives_deleting_its_chat() {

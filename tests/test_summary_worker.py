@@ -79,6 +79,7 @@ class SummaryWorkerTest(unittest.TestCase):
         self.assertEqual(self.generation_options["max_tokens"], 4096)
         self.assertFalse(self.worker.tokenizer.options["enable_thinking"])
         self.assertEqual(self.worker.tokenizer.messages[0]["role"], "system")
+        self.assertIn("understand the exchange from the summaries alone", self.worker.tokenizer.messages[0]["content"])
         self.assertEqual(
             json.loads(self.worker.tokenizer.messages[1]["content"]),
             {"user": LONG_USER, "assistant": LONG_ASSISTANT},
@@ -153,6 +154,37 @@ class SummaryWorkerTest(unittest.TestCase):
                 self.return_model_output(json.dumps({"user": SHORT_USER, "assistant": SHORT_ASSISTANT}))
                 with self.assertRaisesRegex(WorkerError, "^SUMMARY_UNAVAILABLE$"):
                     self.summarize(assistant=assistant)
+
+    def test_removes_a_standalone_assistant_label_before_summarizing(self):
+        body = "예약 시간은 오전 10시예요."
+        expected = {"user": SHORT_USER, "assistant": "예약 시간이 오전 10시라고 답함."}
+        self.return_model_output(json.dumps(expected))
+
+        self.assertEqual(self.summarize(assistant=f"DUM-E\n{body}"), expected)
+        self.assertEqual(json.loads(self.worker.tokenizer.messages[1]["content"])["assistant"], body)
+
+    def test_removes_a_leaked_conversation_time_prefix_before_summarizing(self):
+        assistant = (
+            "[Conversation time: 2026-12-02T15:23:19.454Z]\n"
+            "네, 이주영 님. 이름 저장했습니다. 앞으로 어떻게 불러드리면 될까요?"
+        )
+        expected = {
+            "user": "이름이 이주영임을 기억해 달라고 요청함.",
+            "assistant": "이주영이라는 이름을 저장했다고 답하고 앞으로의 호칭을 물음.",
+        }
+        self.return_model_output(json.dumps(expected, ensure_ascii=False))
+
+        self.assertEqual(self.summarize(user="내 이름은 이주영이야 기억해", assistant=assistant), expected)
+        source = json.loads(self.worker.tokenizer.messages[1]["content"])
+        self.assertNotIn("Conversation time", source["assistant"])
+
+    def test_preserves_the_label_when_referenced_in_the_body(self):
+        body = "DUM-E의 테스트가 오전 10시에 시작해요."
+        expected = {"user": SHORT_USER, "assistant": "DUM-E 테스트가 오전 10시에 시작한다고 답함."}
+        self.return_model_output(json.dumps(expected))
+
+        self.assertEqual(self.summarize(assistant=f"DUM-E\n{body}"), expected)
+        self.assertEqual(json.loads(self.worker.tokenizer.messages[1]["content"])["assistant"], body)
 
     def test_retains_an_assistant_name_when_introducing_itself_is_the_only_content(self):
         candidate = "자신을 DUM-E라고 소개하며 인사함."
@@ -253,6 +285,180 @@ class SummaryWorkerTest(unittest.TestCase):
         self.assertEqual(reply, "자세한 답변")
         self.assertEqual(received, ["자세한", " 답변"])
 
+    def test_chat_sets_the_app_identity_and_uses_the_configured_assistant_name(self):
+        self.worker.sampler = object()
+        self.return_model_output("저는 DUM-E의 AI 비서 보리예요.")
+        self.worker.chat([{"role": "user", "content": "너는 누구야?"}], "보리")
+
+        instruction = self.worker.tokenizer.messages[0]["content"]
+        self.assertIn("You are the local AI assistant in the DUM-E app.", instruction)
+        self.assertIn('Your configured assistant name is "보리".', instruction)
+        self.assertIn("whose creator or developer is being asked about", instruction)
+
+    def test_own_name_lookup_uses_user_statements_from_memory(self):
+        self.worker.sampler = object()
+        self.return_model_output("박유진님이에요.")
+        self.worker.chat(
+            [{"role": "user", "content": "너의 창조자인 나의 이름은?"}], "DUM-E",
+            memories=[{"user": "자신을 박유진이라고 소개함.", "assistant": "이름을 모른다고 답함."}],
+        )
+        instruction = self.worker.tokenizer.messages[0]["content"]
+        prompt = self.worker.tokenizer.messages[-1]["content"]
+        self.assertIn("The current question asks for the user's own name.", instruction)
+        self.assertIn("자신을 박유진이라고 소개함.", prompt)
+        self.assertNotIn("이름을 모른다고 답함.", prompt)
+        self.assertTrue(prompt.endswith("Current user message:\n나의 이름은?"))
+
+    def test_chat_uses_two_recent_turns_and_keeps_relevant_memory_within_the_input_budget(self):
+        class BudgetTokenizer(FakeTokenizer):
+            def apply_chat_template(self, messages, **kwargs):
+                super().apply_chat_template(messages, **kwargs)
+                overflow = "TOO_LARGE" in messages[-1]["content"]
+                return [1] * (4100 if overflow else 4096)
+
+        self.worker.tokenizer = BudgetTokenizer()
+        self.worker.sampler = object()
+        self.return_model_output("선호하는 색상은 초록색이에요.")
+        messages = [{"role": role, "content": content} for role, content in [
+            ("user", "오래된 질문"), ("assistant", "오래된 답"),
+            ("user", "앞 질문"), ("assistant", "앞 답"),
+            ("user", "직전 질문"), ("assistant", "직전 답"),
+            ("user", "내가 선호하는 색상은 뭐야?"),
+        ]]
+        memories = [{"user": "TOO_LARGE", "assistant": ""}, {"user": "초록색을 선호한다고 말함.", "assistant": ""}]
+        self.worker.chat(messages, "DUM-E", memories=memories)
+        prompt = self.worker.tokenizer.messages
+        self.assertEqual(prompt[1:-1], messages[-5:-1])
+        self.assertTrue(prompt[-1]["content"].endswith(messages[-1]["content"]))
+        self.assertIn("초록색을 선호한다고 말함.", prompt[-1]["content"])
+        self.assertNotIn("TOO_LARGE", prompt[-1]["content"])
+
+    def test_chat_marks_recent_turns_and_saved_memories_with_their_times(self):
+        self.worker.sampler = object()
+        self.return_model_output("기억을 참고한 답변입니다.")
+        self.worker.chat([
+            {"role": "user", "content": "지난 약속을 기억해?", "occurredAt": "2026-12-01T03:00:00.000Z"},
+            {"role": "assistant", "content": "네, 기억해요.", "occurredAt": "2026-12-01T03:00:00.000Z"},
+            {"role": "user", "content": "언제였지?", "occurredAt": "2026-12-02T03:00:00.000Z"},
+        ], "DUM-E", memories=[{
+            "occurredAt": "2026-11-30T03:00:00.000Z",
+            "user": "약속은 12월 3일이라고 말함.",
+            "assistant": "확인하겠다고 답함.",
+        }])
+
+        prompt = self.worker.tokenizer.messages
+        self.assertIn("Timestamps are ISO 8601 UTC metadata", prompt[0]["content"])
+        self.assertIn("2026-12-01T03:00:00.000Z", prompt[1]["content"])
+        self.assertIn("2026-12-02T03:00:00.000Z", prompt[0]["content"])
+        self.assertIn("2026-11-30T03:00:00.000Z", prompt[-1]["content"])
+
+    def test_chat_keeps_current_time_out_of_the_current_user_text(self):
+        self.worker.sampler = object()
+        self.return_model_output("네, 이주영 님.")
+        self.worker.chat([
+            {"role": "user", "content": "내 이름은 이주영이야", "occurredAt": "2026-12-02T15:23:19.454Z"},
+        ], "DUM-E")
+
+        prompt = self.worker.tokenizer.messages
+        self.assertIn("2026-12-02T15:23:19.454Z", prompt[0]["content"])
+        self.assertEqual(prompt[-1]["content"], "내 이름은 이주영이야")
+
+    def test_chat_uses_timestamped_user_profile_as_global_context(self):
+        self.worker.sampler = object()
+        self.return_model_output("이주님은 결론을 먼저 듣는 것을 선호해요.")
+        self.worker.chat(
+            [{"role": "user", "content": "내가 어떤 답변을 좋아하지?"}],
+            "DUM-E",
+            profile=[
+                {
+                    "id": 1, "category": "identity", "tag": "name", "gist": "", "text": "이주",
+                    "kind": "explicit", "evidenceCount": 1,
+                    "createdAt": "2026-12-02T01:00:00.000Z", "updatedAt": "2026-12-02T01:00:00.000Z",
+                },
+                {
+                    "id": 2, "category": "format", "tag": "answer_format", "gist": "결론 우선형 답변 선호",
+                    "text": "핵심 결론을 먼저 확인하는 경향이 있음.", "kind": "trend", "evidenceCount": 2,
+                    "createdAt": "2026-12-02T02:00:00.000Z", "updatedAt": "2026-12-03T01:00:00.000Z",
+                },
+            ],
+        )
+
+        instruction = self.worker.tokenizer.messages[0]["content"]
+        self.assertIn("Saved user profile", instruction)
+        self.assertIn('"tag": "name"', instruction)
+        self.assertIn("2026-12-03T01:00:00.000Z", instruction)
+        self.assertIn("Prefer explicit and more recently updated profile information", instruction)
+
+    def test_extracts_explicit_user_information_and_preference_observations(self):
+        expected = {"items": [
+            {
+                "action": "add", "basis": "explicit", "category": "identity",
+                "tag": "name", "text": "이주",
+            },
+            {
+                "action": "observe", "basis": "explicit", "category": "format",
+                "tag": "answer_format", "text": "답변에서 결론을 먼저 듣고 싶다고 밝힘",
+            },
+        ]}
+        self.return_model_output(json.dumps(expected, ensure_ascii=False))
+
+        result = json.loads(self.worker.extract_profile(
+            "내 이름은 이주고 답은 항상 결론부터 말해줘",
+            [{"id": 4, "category": "language", "tag": "default_language", "text": "한국어"}],
+            str(self.cancel_path),
+        ))
+
+        self.assertEqual(result, expected)
+        self.assertEqual(self.generation_options["max_tokens"], 1200)
+        prompt = self.worker.tokenizer.messages
+        self.assertIn("Extract user profile operations", prompt[0]["content"])
+        self.assertIn("내 이름은 이주", prompt[1]["content"])
+        self.assertIn("default_language", prompt[1]["content"])
+
+    def test_profile_extraction_normalizes_a_repeated_category_prefix(self):
+        self.return_model_output(json.dumps({"items": [{
+            "action": "add", "basis": "explicit", "category": "identity",
+            "tag": "identity_name", "text": "이주영",
+        }]}, ensure_ascii=False))
+
+        result = json.loads(self.worker.extract_profile(
+            "내 이름은 이주영이야 기억해", [], str(self.cancel_path),
+        ))
+
+        self.assertEqual(result["items"][0]["tag"], "name")
+
+    def test_profile_extraction_rejects_unsupported_or_unsafe_operations(self):
+        invalid_items = [
+            {"action": "add", "basis": "inferred", "category": "identity", "tag": "name", "text": "추측"},
+            {"action": "observe", "basis": "explicit", "category": "preference", "tag": "invented", "text": "임의"},
+            {"action": "delete", "basis": "explicit", "category": "identity", "tag": "name", "text": "남은 값"},
+        ]
+        for item in invalid_items:
+            with self.subTest(item=item):
+                self.return_model_output(json.dumps({"items": [item]}, ensure_ascii=False))
+                with self.assertRaisesRegex(WorkerError, "^PROFILE_EXTRACTION_UNAVAILABLE$"):
+                    self.worker.extract_profile("사용자 정보", [], str(self.cancel_path))
+
+    def test_synthesizes_profile_from_timestamped_observations(self):
+        expected = {
+            "gist": "결론 우선형 답변 선호",
+            "text": "핵심 결론을 먼저 확인하고 세부 근거를 이어서 보는 경향이 있음.",
+        }
+        self.return_model_output(json.dumps(expected, ensure_ascii=False))
+
+        result = json.loads(self.worker.synthesize_profile(
+            "format", "answer_format", [
+                {"value": "결론을 먼저 요청함", "basis": "inferred", "occurredAt": "2026-12-02T01:00:00.000Z"},
+                {"value": "핵심부터 듣고 싶다고 밝힘", "basis": "explicit", "occurredAt": "2026-12-03T01:00:00.000Z"},
+            ], str(self.cancel_path),
+        ))
+
+        self.assertEqual(result, expected)
+        self.assertEqual(self.generation_options["max_tokens"], 500)
+        prompt = self.worker.tokenizer.messages[1]["content"]
+        self.assertIn("2026-12-02T01:00:00.000Z", prompt)
+        self.assertIn("explicit", prompt)
+
     def test_short_turn_can_return_a_longer_third_person_summary(self):
         expected = {
             "user": "많이 보고 싶었다고 말함.",
@@ -263,12 +469,22 @@ class SummaryWorkerTest(unittest.TestCase):
         self.assertEqual(self.summarize("너무보고싶었어~", "다시 만나서 반가워!"), expected)
 
     def test_accepts_complete_korean_reporting_forms(self):
-        for ending in ("요청했다", "설명하였다", "물어보았다", "부탁함", "물음"):
+        for ending in ("요청했다", "설명하였다", "물어보았다", "부탁함", "물음", "문의했다", "물어보았습니다"):
             with self.subTest(ending=ending):
                 expected = {"user": f"진행 상황을 알려 달라고 {ending}.", "assistant": SHORT_ASSISTANT}
                 self.return_model_output(json.dumps(expected))
 
                 self.assertEqual(self.summarize(user="진행 상황이 궁금해요."), expected)
+
+    def test_accepts_attributed_korean_statements_with_multiple_reporting_verbs(self):
+        expected = {
+            "user": SHORT_USER,
+            "assistant": "피자를 좋아한다는 점을 이해했음을 나타냈습니다. 마르게리타와 치즈 피자를 예시로 들었다.",
+        }
+        self.return_model_output(json.dumps(expected))
+        self.assertEqual(self.summarize(
+            assistant="피자를 좋아하시는군요! 마르게리타나 치즈 피자는 어떠세요?",
+        ), expected)
 
     def test_rejects_verbatim_text_and_keyword_fragments(self):
         for candidate in (

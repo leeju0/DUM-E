@@ -5,11 +5,23 @@ import type { Message } from "./model";
 export type ChatSummary = { id: string; title: string };
 export type TurnSummary = {
   id: number;
+  chatId: string;
   createdAt: string;
   summary: { user: string; assistant: string } | null;
   legacy: boolean;
   failed: boolean;
   canDelete: boolean;
+};
+export type UserProfileItem = {
+  id: number;
+  category: string;
+  tag: string;
+  gist: string;
+  text: string;
+  kind: "explicit" | "trend" | "manual";
+  evidenceCount: number;
+  createdAt: string;
+  updatedAt: string;
 };
 
 export function listChats(): Promise<ChatSummary[]> {
@@ -34,6 +46,14 @@ export function deleteChat(chatId: string): Promise<void> {
 
 export function deleteTurnSummary(chatId: string, turnId: number): Promise<void> {
   return invoke("delete_turn_summary", { chatId, turnId });
+}
+
+export function updateUserProfile(id: number, text: string): Promise<void> {
+  return invoke("update_user_profile", { id, text });
+}
+
+export function deleteUserProfile(id: number): Promise<void> {
+  return invoke("delete_user_profile", { id });
 }
 
 function subscribe<T>(
@@ -80,6 +100,36 @@ export function watchTurnSummaries(
 
 export function watchSavedChats(onChats: (chats: ChatSummary[]) => void, onError: () => void): () => void {
   return watchSummaryRecords(() => invoke<ChatSummary[]>("list_saved_chats"), onChats, onError);
+}
+
+export function watchSavedMemories(
+  onMemories: (memories: TurnSummary[]) => void,
+  onError: () => void,
+): () => void {
+  return watchSummaryRecords(() => invoke<TurnSummary[]>("list_saved_memories"), onMemories, onError);
+}
+
+export function watchUserProfile(
+  onItems: (items: UserProfileItem[]) => void,
+  onError: () => void,
+): () => void {
+  let latestRequest = 0;
+
+  async function refresh(signal: AbortSignal) {
+    const request = ++latestRequest;
+    try {
+      const items = await invoke<UserProfileItem[]>("list_user_profile");
+      if (!signal.aborted && request === latestRequest) onItems(items);
+    } catch {
+      if (!signal.aborted && request === latestRequest) onError();
+    }
+  }
+
+  return subscribe<null>("user-profile-changed", (_payload, signal) => {
+    void refresh(signal);
+  }, (signal) => {
+    if (latestRequest === 0) void refresh(signal);
+  });
 }
 
 function watchSummaryRecords<T>(

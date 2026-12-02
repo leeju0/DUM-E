@@ -5,6 +5,7 @@ mod install;
 mod memory;
 mod model;
 mod turn_summary;
+mod user_profile;
 
 use install::InstallState;
 use model::ModelState;
@@ -25,8 +26,12 @@ fn main() {
             chat_history::get_chat_messages,
             chat_history::save_chat_turn,
             chat_history::list_turn_summaries,
+            chat_history::list_saved_memories,
             chat_history::list_saved_chats,
             chat_history::delete_turn_summary,
+            user_profile::list_user_profile,
+            user_profile::update_user_profile,
+            user_profile::delete_user_profile,
             turn_summary::get_turn_summary_status,
             chat_history::rename_chat,
             chat_history::delete_chat,

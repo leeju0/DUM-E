@@ -31,9 +31,27 @@ export function unloadModel(kind: ModelKind): Promise<void> {
   return invoke("unload_model", { kind });
 }
 
-export function generateReply(messages: Message[], assistantName: string, onDelta: (text: string) => void): Promise<string> {
+export type ModelBatchResults<T> = Record<ModelKind, PromiseSettledResult<T>>;
+
+export async function loadAllModels(paths: Record<ModelKind, string>): Promise<ModelBatchResults<string>> {
+  const [chat, embedding] = await Promise.allSettled([
+    loadModel("chat", paths.chat),
+    loadModel("embedding", paths.embedding),
+  ]);
+  return { chat, embedding };
+}
+
+export async function unloadAllModels(): Promise<ModelBatchResults<void>> {
+  const [chat, embedding] = await Promise.allSettled([
+    unloadModel("chat"),
+    unloadModel("embedding"),
+  ]);
+  return { chat, embedding };
+}
+
+export function generateReply(chatId: string | null, userInput: string, assistantName: string, onDelta: (text: string) => void): Promise<string> {
   const chunks = new Channel<string>(onDelta);
-  return invoke<string>("send_message", { messages, assistantName, chunks }).finally(() => {
+  return invoke<string>("send_message", { chatId, userInput, assistantName, chunks }).finally(() => {
     chunks.onmessage = () => {};
   });
 }

@@ -4,5 +4,6 @@ src-tauri/gen/schemas/
 src-tauri/target/
 .venv/
 .tools/
+reference/
 __pycache__/
 .DS_Store
